@@ -6,6 +6,21 @@
 
 agentdex indexes conversations from AI coding assistants (Cursor, Claude Code, Codex, OpenCode) into a local database with full-text and semantic search. Find that conversation where you debugged that tricky auth issue, correlate git commits to AI sessions, or analyze your coding patterns.
 
+## Scoped keyword search in v0.5
+
+Use a private profile to search selected projects, accounts and local chat exports without generating embeddings. Both the CLI and the read-only MCP server use the same search, with filters applied before pagination. Hits include short excerpts and references to original turns.
+
+```sh
+export DEX_PROFILE="$HOME/.agentdex-demo"
+dex init
+# Add approved sources to profile.json as described in the guide.
+dex sync --dry-run
+dex sync
+dex search '"cache invalidation"' --project demo
+```
+
+See the [profile guide](https://github.com/tvergho/agentdex/blob/v0.5.0/docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
+
 ## Features
 
 - **Full-text search** across all your AI conversations
@@ -41,7 +56,7 @@ This installs the `dex` command globally.
 
 ### From Source
 
-Requires [Bun](https://bun.sh) or Node.js 18+:
+Use [Bun](https://bun.sh) for development and Node.js 20 or 22 for the packaged CLI:
 
 ```bash
 git clone https://github.com/tvergho/agentdex.git

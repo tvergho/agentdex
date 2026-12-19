@@ -1823,3 +1823,7 @@ export const billingEventsRepo = {
     });
   },
 };
+
+// Scoped profiles reuse the same conversation, message and FTS tables. Readers open
+// a published generation directly so MCP never runs schema repair or auto-sync.
+export { rowToConversation, rowToMessage };

@@ -50,6 +50,7 @@ describe('analytics', () => {
 
     it('aggregates conversation stats within period', async () => {
       const conv1 = createConversation({
+        source: 'codex', // Cursor usage comes from billing events.
         createdAt: new Date().toISOString(),
         messageCount: 10,
         totalInputTokens: 1000,
@@ -58,6 +59,7 @@ describe('analytics', () => {
         totalLinesRemoved: 20,
       });
       const conv2 = createConversation({
+        source: 'codex', // Cursor usage comes from billing events.
         createdAt: new Date().toISOString(),
         messageCount: 5,
         totalInputTokens: 500,
@@ -81,6 +83,7 @@ describe('analytics', () => {
 
     it('includes cache tokens in input total', async () => {
       const conv = createConversation({
+        source: 'codex', // Cursor usage comes from billing events.
         createdAt: new Date().toISOString(),
         totalInputTokens: 1000,
         totalCacheCreationTokens: 200,
@@ -550,6 +553,7 @@ describe('analytics', () => {
   describe('getSummaryStats', () => {
     it('returns combined summary stats', async () => {
       const conv = createConversation({
+        source: 'codex', // Cursor usage comes from billing events.
         createdAt: new Date().toISOString(),
         messageCount: 10,
         totalInputTokens: 1000,

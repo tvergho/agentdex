@@ -39,11 +39,14 @@ describe('Source constants', () => {
     expect(ALL_SOURCES).toContain('claude-code');
     expect(ALL_SOURCES).toContain('codex');
     expect(ALL_SOURCES).toContain('opencode');
-    expect(ALL_SOURCES).toHaveLength(4);
+    expect(ALL_SOURCES).toHaveLength(10);
+    for (const name of ['t3', 'antigravity', 'gemini', 'grok', 'chatgpt', 'claude']) {
+      expect(ALL_SOURCES).toContain(name);
+    }
   });
 
   it('SOURCE_INFO has entry for each source', () => {
-    expect(Object.keys(SOURCE_INFO)).toHaveLength(4);
+    expect(Object.keys(SOURCE_INFO).sort()).toEqual([...ALL_SOURCES].sort());
     expect(SOURCE_INFO[Source.Cursor]).toBeDefined();
     expect(SOURCE_INFO[Source.ClaudeCode]).toBeDefined();
     expect(SOURCE_INFO[Source.Codex]).toBeDefined();

@@ -136,7 +136,10 @@ describe('Claude Code parser', () => {
       });
 
       const conv = conversations[0]!;
-      expect(conv.totalInputTokens).toBe(225);
+      // Peak input excludes cache, while cumulative input counts both calls.
+      expect(conv.totalInputTokens).toBe(150);
+      expect(conv.sumInputTokens).toBe(250);
+      expect(conv.totalInputTokens! + conv.totalCacheCreationTokens! + conv.totalCacheReadTokens!).toBe(225);
       expect(conv.totalOutputTokens).toBe(200);
       expect(conv.totalCacheCreationTokens).toBe(50);
       expect(conv.totalCacheReadTokens).toBe(25);

@@ -1,0 +1,294 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, statSync, symlinkSync, realpathSync, mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { Feed, snapshot, files, extractFeed } from '../../src/adapters/scoped';
+import Database from 'better-sqlite3';
+import { version } from '../../package.json';
+
+test('scoped CLI and MCP filter first, replay, interruption, deletion and isolation', async (t) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-scope-'));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
+  const run = (...args: string[]) =>
+    JSON.parse(
+      execFileSync(process.execPath, [entry, ...args], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    );
+  const write = (path: string, x: unknown) =>
+    writeFileSync(join(home, path), JSON.stringify(x), { mode: 0o600 });
+  const sources = ['noise', 'right', 'other'].map((key) => ({
+    key,
+    account: key === 'other' ? 'two' : 'one',
+    project: key,
+    workspace: 'test',
+    surface: 'web',
+    root: join(home, key),
+    provider: 'claude',
+    approved: true,
+    folder: true,
+    allow: [key === 'noise' ? 'n' : 'same'],
+    exclude: ['excluded'],
+  }));
+  const cfg = () => write('profile.json', { version: 1, sources });
+  cfg();
+  for (const s of sources) {
+    mkdirSync(s.root);
+    const chat = {
+      uuid: s.allow[0],
+      chat_messages: Array.from({ length: s.key === 'noise' ? 420 : 1 }, (_, i) => ({
+        uuid: String(i),
+        sender: 'human',
+        created_at: '2026-02-01T00:00:00Z',
+        text: s.key === 'noise' ? 'needle' : 'needle lab_x-7 blue jay api_key=abc123',
+      })),
+    };
+    write(s.key + '/conversations.json', [
+      chat,
+      { uuid: 'excluded', chat_messages: [{ uuid: 'a', sender: 'human', text: 'NEVER_VISIBLE' }] },
+    ]);
+    if (s.key === 'right') write('right/conversations-001.json', [chat]);
+  }
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  assert.equal(run('sync', '--dry-run').generation, undefined);
+  const gen = run('sync').generation;
+  assert.equal(run('sync').generation, gen);
+  assert.equal(
+    run(
+      'search',
+      'needle',
+      '--project',
+      'right',
+      '--role',
+      'user',
+      '--from',
+      '2026-01-01',
+      '--limit',
+      '1',
+    ).total,
+    1,
+  );
+  assert.equal(run('search', 'needle').total, 422);
+  assert.equal(run('search', 'NEVER_VISIBLE').total, 0);
+  assert.equal(run('search', '"blue jay"').total, 2);
+  assert.equal(run('search', 'lab_x-7', '--account', 'two').total, 1);
+  const client = new Client({ name: 'fixture', version: '1' });
+  await client.connect(
+    new StdioClientTransport({ command: process.execPath, args: [entry, 'serve'], env }),
+  );
+  t.after(() => client.close());
+  const call = async (args: object) =>
+    JSON.parse((await client.callTool({ name: 'search', arguments: args })).content[0].text);
+  assert.equal(client.getServerVersion()?.version, version);
+  assert.equal((await client.listTools()).tools.length, 1);
+  const result = await call({ query: 'needle', project: 'right', limit: 1 });
+  assert.equal(result.total, 1);
+  assert(!JSON.stringify(result).includes('abc123'));
+  assert.equal((await call({ turn: result.results[0].turn })).total, 1);
+  const old = run('status').sources.right.success;
+  writeFileSync(join(home, 'right/conversations-001.json'), '[');
+  write('other/conversations.json', [
+    { uuid: 'same', chat_messages: [{ uuid: '0', sender: 'human', text: 'another' }] },
+  ]);
+  const after = run('sync');
+  assert.equal(after.sources.right.success, old);
+  assert(after.sources.right.error);
+  assert.equal((await call({ query: 'another' })).total, 1);
+  sources[1]!.exclude.push('same');
+  cfg();
+  assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
+  run('sync');
+  assert.equal(run('search', '--turn', result.results[0].turn).total, 0);
+  run('purge', 'two', '--confirm', 'two');
+  assert.equal((await call({ query: 'another' })).total, 0);
+});
+test('consumer formats retain branches and skip hidden parts', () => {
+  const feed = (provider: string) =>
+    Feed.parse({
+      provider,
+      root: '/test',
+      project: 'test',
+      key: 'test',
+      surface: 'web',
+      workspace: 'a',
+      account: 'one',
+      approved: true,
+    });
+  const node = (id: string) => ({
+    parent: 'p',
+    message: { id, author: { role: 'assistant' }, content: { parts: ['result'] } },
+  });
+  assert.deepEqual(
+    snapshot(
+      feed('chatgpt'),
+      JSON.stringify([{ id: 'c', mapping: { a: node('1'), b: node('2') } }]),
+    )[0]?.turns.map((t) => t.branch),
+    ['a', 'b'],
+  );
+  assert.equal(
+    snapshot(feed('gemini'), '[{"time":"2025-01-01","title":"Prompted birds"}]')[0]?.turns[0]?.text,
+    'birds',
+  );
+  assert.equal(
+    snapshot(
+      feed('grok'),
+      '[{"conversation":{"id":"c"},"responses":[{"response":{"_id":"m","sender":"human","message":"ok"}}]}]',
+    )[0]?.turns[0]?.role,
+    'user',
+  );
+});
+
+test('ZIP snapshots read named members only and quarantine mixed conversations', (t) => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'dex-zip-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const f = Feed.parse({
+    provider: 'claude',
+    project: 'fixture',
+    account: 'p',
+    workspace: 'p',
+    surface: 'web',
+    key: 'p',
+    approved: true,
+    root,
+    folder: true,
+    blockTerms: ['employer-only'],
+    allow: ['ok', 'mixed', 'temp'],
+  });
+  const chats = ['ok', 'mixed', 'temp', 'unapproved'].map((uuid) => ({
+    uuid,
+    is_temporary: uuid === 'temp',
+    chat_messages: [
+      { uuid: 'msg', sender: 'human', text: uuid === 'mixed' ? 'Employer-only private' : 'sample' },
+    ],
+  }));
+  writeFileSync(join(root, 'conversations-001.json'), JSON.stringify(chats));
+  writeFileSync(join(root, 'account.json'), 'not a chat');
+  execFileSync('zip', ['-qm', 'export.zip', 'conversations-001.json', 'account.json'], { cwd: root });
+  const result = extractFeed(f, files(f));
+  assert.equal(result.held, 3);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0]?.conversation.sourceRef.originalId, 'ok');
+});
+
+test('cursor legacy inline conversation is read once with stable ids', (t) => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'dex-cursor-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'state.vscdb');
+  const db = new Database(path);
+  db.exec('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)');
+  const put = (k: string, v: unknown) =>
+    db.prepare('INSERT INTO cursorDiskKV VALUES (?,?)').run(k, JSON.stringify(v));
+  put('composerData:c1', {
+    createdAt: 1735689600000,
+    fullConversationHeadersOnly: [{ bubbleId: 'b1' }],
+    conversation: [
+      { bubbleId: 'b1', type: 1, text: 'duplicate of header bubble' },
+      { bubbleId: 'b2', type: 2, text: 'legacy reply token=abc123' },
+      { type: 1, text: 'no bubble id' },
+      { type: 3, text: 'tool noise' },
+      { type: 2, richText: 'ignored' },
+    ],
+  });
+  put('bubbleId:c1:b1', { type: 1, text: 'header question' });
+  put('composerData:c2', { isArchived: true, conversation: [{ type: 1, text: 'archived' }] });
+  db.close();
+  const f = Feed.parse({
+    provider: 'cursor',
+    project: 'fixture',
+    account: 'p',
+    workspace: 'p',
+    surface: 'ide',
+    key: 'cur',
+    approved: true,
+    root: path,
+    allow: ['c1', 'c2'],
+  });
+  const run = () => extractFeed(f, [path]);
+  const a = run();
+  assert.equal(a.rows.length, 1);
+  const msgs = a.rows[0]!.messages;
+  assert.equal(msgs.length, 3);
+  assert.ok(msgs[0]!.content.includes('header question'));
+  assert.ok(!msgs.some((m) => /tool noise|ignored|duplicate|abc123/.test(m.content)));
+  assert.deepEqual(
+    run().rows[0]!.messages.map((m) => m.id),
+    msgs.map((m) => m.id),
+  );
+});
+
+test('private init and opt-in discovery enforce project, ownership and changed exclusions', (t) => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'dex-discovery-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, 'profile');
+  const file = join(home, 'profile.json');
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const run = (profile: string, ...args: string[]) =>
+    JSON.parse(execFileSync(process.execPath, [entry, ...args], {
+      env: { HOME: dir, DEX_PROFILE: profile, PATH: process.env.PATH! },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+  assert.throws(() => run('', 'status'));
+  assert.throws(() => run('relative', 'init'));
+  run(home, 'init');
+  assert.throws(() => run(home, 'init'));
+  assert.equal(statSync(home).mode & 0o777, 0o700);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  chmodSync(file, 0o644);
+  assert.throws(() => run(home, 'status'));
+  chmodSync(file, 0o600);
+  const root = join(dir, 'sessions');
+  const day = join(root, '2026/02/01');
+  mkdirSync(day, { recursive: true });
+  const feed = {
+    key: 'local', project: 'demo', account: 'one', workspace: 'w', surface: 'cli',
+    provider: 'codex', root, cwd: '/repo', approved: true, discover: true,
+    blockTerms: [] as string[], exclude: ['skip'],
+  };
+  for (const extra of [{ cwd: undefined }, { provider: 'chatgpt' }, { allow: ['a'] }])
+    assert.throws(() => Feed.parse({ ...feed, ...extra }));
+  const cfg = () => writeFileSync(file, JSON.stringify({ version: 1, sources: [feed] }));
+  cfg();
+  const transcript = (id: string, cwd: string, dest = day) => {
+    const records = [
+      { type: 'session_meta', payload: { id, cwd } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'anchor ' + id } },
+    ];
+    const path = join(dest, id + '.jsonl');
+    writeFileSync(path, records.map((r) => JSON.stringify(r)).join('\n'));
+    return path;
+  };
+  transcript('first', '/repo');
+  transcript('foreign', '/other');
+  transcript('skip', '/repo');
+  symlinkSync(transcript('linked', '/repo', dir), join(root, 'symlink.jsonl'));
+  const dry = run(home, 'sync', '--dry-run');
+  assert.equal(dry.sources.local.count, 1);
+  assert.equal(run(home, 'status').generation, undefined);
+  run(home, 'sync');
+  const hit = run(home, 'search', 'anchor');
+  assert.equal(hit.total, 1);
+  assert.match(hit.results[0].path, /first\.jsonl:L2$/);
+  transcript('second', '/repo');
+  const gen = run(home, 'sync').generation;
+  assert.equal(run(home, 'sync').generation, gen);
+  assert.equal(run(home, 'search', 'anchor').total, 2);
+  feed.blockTerms.push('first');
+  cfg();
+  assert.equal(run(home, 'search', 'anchor').total, 0);
+  run(home, 'sync');
+  assert.equal(run(home, 'search', 'anchor').total, 1);
+  const claude = Feed.parse({ ...feed, provider: 'claude-code' });
+  const thread = join(root, 'claude.jsonl');
+  const msg = { type: 'user', sessionId: 'cc', cwd: '/repo', message: { content: 'hello' } };
+  writeFileSync(thread, JSON.stringify(msg));
+  assert.equal(extractFeed(claude, [thread]).rows.length, 1);
+  writeFileSync(thread, JSON.stringify(msg) + '\n' + JSON.stringify({ ...msg, cwd: '/other' }));
+  assert.equal(extractFeed(claude, [thread]).rows.length, 0);
+});

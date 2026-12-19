@@ -219,7 +219,9 @@ describe('Codex parser', () => {
       const conversation = extractConversation('rollout-abc', filePath);
 
       expect(conversation!.totalInputTokens).toBe(800);
-      expect(conversation!.totalOutputTokens).toBe(500);
+      expect(conversation!.totalOutputTokens).toBe(200);
+      expect(conversation!.sumInputTokens).toBe(1000);
+      expect(conversation!.sumOutputTokens).toBe(500);
     });
 
     it('parses apply_patch for file edits', async () => {

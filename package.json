@@ -1,7 +1,7 @@
 {
   "name": "agentdex",
-  "version": "0.4.2",
-  "description": "Local search engine for AI coding agent conversations (Cursor, Claude Code, Codex, OpenCode)",
+  "version": "0.5.0",
+  "description": "Local search for AI coding conversations and approved chat exports, with optional scoped profiles and read-only MCP search",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -21,14 +21,21 @@
     "claude",
     "codex",
     "opencode",
-    "conversations"
+    "conversations",
+    "mcp",
+    "full-text-search",
+    "chatgpt",
+    "gemini",
+    "antigravity",
+    "t3"
   ],
   "bin": {
     "dex": "./bin/dex"
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "docs/scoped-history.md"
   ],
   "engines": {
     "node": ">=18 <23"
@@ -38,7 +45,7 @@
     "dev:bun": "LANCEDB_LOG=error bun run src/index.ts",
     "dev:chat": "DEX_OPENCODE_BIN=${DEX_OPENCODE_BIN:-$HOME/.dex/dev/opencode} LANCEDB_LOG=error tsx src/index.ts chat",
     "opencode:build": "cd /tmp/opencode-fork && bun install && bun run build --single && mkdir -p ~/.dex/dev && cp /tmp/opencode-fork/packages/opencode/dist/opencode-darwin-arm64/bin/opencode ~/.dex/dev/opencode",
-    "build": "tsup src/index.ts --format esm --target node18 --shims",
+    "build": "tsup src/index.ts --format esm --target node18 --shims --clean",
     "prepublishOnly": "bun run build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/",
@@ -47,7 +54,8 @@
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
     "test:cursor": "node --import tsx --test tests/unit/adapters/cursor.node-test.ts",
-    "test:all": "bun test && npm run test:cursor",
+    "test:scoped": "node --import tsx --test tests/integration/scoped.node-test.ts",
+    "test:all": "bun run build && bun test && npm run test:cursor && npm run test:scoped",
     "reset": "rm -rf ~/.dex 2>/dev/null; echo '✓ Data directory reset'"
   },
   "dependencies": {

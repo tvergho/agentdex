@@ -6,6 +6,12 @@ export const Source = {
   ClaudeCode: 'claude-code',
   Codex: 'codex',
   OpenCode: 'opencode',
+  Grok: 'grok',
+  Claude: 'claude',
+  ChatGPT: 'chatgpt',
+  T3: 't3',
+  Antigravity: 'antigravity',
+  Gemini: 'gemini',
 } as const;
 
 // Type for source values
@@ -20,6 +26,12 @@ export const SourceTypeSchema = z.enum([
   Source.ClaudeCode,
   Source.Codex,
   Source.OpenCode,
+  Source.Grok,
+  Source.Claude,
+  Source.ChatGPT,
+  Source.T3,
+  Source.Antigravity,
+  Source.Gemini,
 ]);
 
 // Source display information
@@ -33,6 +45,12 @@ export const SOURCE_INFO: Record<SourceType, SourceInfo> = {
   [Source.Cursor]: { id: Source.Cursor, name: 'Cursor', color: 'cyan' },
   [Source.ClaudeCode]: { id: Source.ClaudeCode, name: 'Claude Code', color: 'magenta' },
   [Source.Codex]: { id: Source.Codex, name: 'Codex', color: 'yellow' },
+  [Source.Gemini]: { id: Source.Gemini, name: 'Gemini', color: 'blue' },
+  [Source.Antigravity]: { id: Source.Antigravity, name: 'Antigravity', color: 'blue' },
+  [Source.T3]: { id: Source.T3, name: 'T3', color: 'blue' },
+  [Source.ChatGPT]: { id: Source.ChatGPT, name: 'ChatGPT', color: 'blue' },
+  [Source.Claude]: { id: Source.Claude, name: 'Claude', color: 'blue' },
+  [Source.Grok]: { id: Source.Grok, name: 'Grok', color: 'blue' },
   [Source.OpenCode]: { id: Source.OpenCode, name: 'OpenCode', color: 'green' },
 };
 
@@ -59,6 +77,12 @@ export const SourceRef = z.object({
   workspacePath: z.string().optional(),
   originalId: z.string(),
   dbPath: z.string(),
+  scope: z.object({
+    account: z.string(), workspace: z.string(), surface: z.string(), root: z.string(),
+    key: z.string(), policy: z.string().optional(), instance: z.string().optional(), nativeId: z.string().optional(),
+    turns: z.record(z.object({ originalId: z.string(), parent: z.string().optional(),
+      reference: z.string(), branch: z.string().optional() })),
+  }).optional(),
 });
 export type SourceRef = z.infer<typeof SourceRef>;
 
