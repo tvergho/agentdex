@@ -57,6 +57,9 @@ export function permitted(c: Conversation, feeds: Feed[]) {
 }
 export const Query = z.object({
   query: z.string().trim().min(1).max(200).optional(),
+  recent: z.boolean().optional().describe(
+    'Latest dated turn per session, newest first. Requires exact project, account, workspace and role. No terms or turn. Maximum 6 results. Newer messages may repeat older claims.',
+  ),
   turn: z
     .string()
     .regex(/^[a-f0-9]{32}$/)
@@ -127,7 +130,14 @@ export async function lookup(home: string, args: unknown) {
   const terms = (q.query?.match(/"[^"]+"|\S+/g) || [])
     .map((x) => x.replace(/^"|"$/g, '').trim().toLowerCase())
     .filter(Boolean);
-  if (!q.turn && !terms.length) throw Error('supply terms or a turn');
+  if (q.recent) {
+    if (
+      !q.project?.trim() || !q.workspace?.trim() || !q.account?.trim() || !q.role ||
+      q.query || q.turn || q.limit > 6 || q.offset !== 0
+    ) {
+      throw Error('recent requires an exact scope and role without a query, turn or offset');
+    }
+  } else if (!q.turn && !terms.length) throw Error('supply terms or a turn');
   const profile = config(home),
     gen = status(home).generation;
   if (!gen) return { total: 0, results: [] };
@@ -143,6 +153,7 @@ export async function lookup(home: string, args: unknown) {
         (!q.workspace || s.workspace === q.workspace) &&
         (!q.surface || s.surface === q.surface) &&
         (!q.project || [c.projectName, c.workspacePath].includes(q.project)) &&
+        (!q.recent || c.projectName === q.project) &&
         (!q.provider || c.source === q.provider) &&
         (!q.turn || s.turns[q.turn])
       );
@@ -161,7 +172,36 @@ export async function lookup(home: string, args: unknown) {
       // same table's scoped scan to preserve punctuation and substring matches.
       const token = terms.find((t) => /^[a-z0-9]{3,30}$/.test(t));
       let rows;
-      if (!q.turn && token) {
+      if (q.recent) {
+        // Inspect only metadata to select one row per eligible conversation. Apply the
+        // same role, date and conversation predicates to the subsequent content read.
+        const latest = new Map<string, { id: string; time: number; index: number }>();
+        const metadata = mt.query().where(filter).select(['id', 'conversation_id', 'timestamp', 'message_index']);
+        for await (const batch of metadata) {
+          for (const item of batch.toArray()) {
+            const id = String(item.id);
+            const conversationId = String(item.conversation_id);
+            const timestamp = item.timestamp;
+            if (!byId.get(conversationId)?.sourceRef.scope?.turns[id]) continue;
+            if (typeof timestamp !== 'string' || !timestamp) continue;
+            const time = Date.parse(timestamp);
+            if (!Number.isFinite(time)) continue;
+            const index = Number(item.message_index);
+            const old = latest.get(conversationId);
+            if (
+              !old || time > old.time ||
+              (time === old.time && (index > old.index || (index === old.index && id < old.id)))
+            ) {
+              latest.set(conversationId, { id, time, index });
+            }
+          }
+        }
+        const chosen = Array.from(latest.values(), (x) => x.id);
+        if (!chosen.length) continue;
+        if (chosen.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid message id');
+        const selectedIds = "id IN ('" + chosen.join("','") + "')";
+        rows = await mt.query().where(filter + ' AND ' + selectedIds).select(columns).toArray();
+      } else if (!q.turn && token) {
         const n = await mt.countRows(filter);
         if (!n) continue;
         rows = await mt
@@ -179,6 +219,10 @@ export async function lookup(home: string, args: unknown) {
         if (q.turn) {
           if (center && Math.abs(m.messageIndex - center.messageIndex) <= q.radius)
             hits.push({ c, m, score: -m.messageIndex, pos: 0 });
+          continue;
+        }
+        if (q.recent) {
+          hits.push({ c, m, score: Date.parse(m.timestamp!), pos: 0 });
           continue;
         }
         const value = m.content.toLowerCase();

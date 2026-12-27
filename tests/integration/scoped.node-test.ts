@@ -87,11 +87,37 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   const call = async (args: object) =>
     JSON.parse((await client.callTool({ name: 'search', arguments: args })).content[0].text);
   assert.equal(client.getServerVersion()?.version, version);
-  assert.equal((await client.listTools()).tools.length, 1);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map((tool) => tool.name), ['search', 'recent', 'context']);
+  assert(tools.every((tool) => tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint));
+  const read = async (name: string, args: object) => {
+    const response = await client.callTool({ name, arguments: args });
+    assert(!response.isError);
+    return JSON.parse(response.content[0].text);
+  };
+  const scope = { project: 'right', account: 'one', workspace: 'test', role: 'user' };
+  const recent = await read('recent', scope);
+  assert.equal(recent.total, 1);
+  assert(!JSON.stringify(recent).includes('abc123'));
+  for (const filter of [{ account: 'two' }, { workspace: 'other' }, { provider: 'codex' },
+    { role: 'assistant' }, { to: '2026-01-31' }, { from: '2026-02-02' }]) {
+    assert.equal((await read('recent', { ...scope, ...filter })).total, 0);
+  }
+  for (const bad of [{}, { ...scope, project: ' ' }, { ...scope, limit: 7 }, { ...scope, role: 'tool' }]) {
+    assert((await client.callTool({ name: 'recent', arguments: bad })).isError);
+  }
+  const tie = await read('recent', { ...scope, project: 'noise' });
+  assert.equal(tie.results.length, 1);
+  assert.equal(tie.results[0].originalMessage, '419');
   const result = await call({ query: 'needle', project: 'right', limit: 1 });
   assert.equal(result.total, 1);
   assert(!JSON.stringify(result).includes('abc123'));
   assert.equal((await call({ turn: result.results[0].turn })).total, 1);
+  const expansion = { turn: result.results[0].turn, radius: 2 };
+  assert.equal(recent.results[0].turn, expansion.turn);
+  assert.deepEqual(await read('context', expansion), await call(expansion));
+  assert.equal((await read('context', { ...expansion, project: 'other' })).total, 0);
+  assert((await client.callTool({ name: 'context', arguments: { ...expansion, radius: 4 } })).isError);
   const old = run('status').sources.right.success;
   writeFileSync(join(home, 'right/conversations-001.json'), '[');
   write('other/conversations.json', [
@@ -104,6 +130,8 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   sources[1]!.exclude.push('same');
   cfg();
   assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
+  assert.equal((await read('recent', scope)).total, 0);
+  assert.equal((await read('context', expansion)).total, 0);
   run('sync');
   assert.equal(run('search', '--turn', result.results[0].turn).total, 0);
   run('purge', 'two', '--confirm', 'two');
@@ -291,4 +319,49 @@ test('private init and opt-in discovery enforce project, ownership and changed e
   assert.equal(extractFeed(claude, [thread]).rows.length, 1);
   writeFileSync(thread, JSON.stringify(msg) + '\n' + JSON.stringify({ ...msg, cwd: '/other' }));
   assert.equal(extractFeed(claude, [thread]).rows.length, 0);
+});
+
+test('recent ranks across batches and filters before selecting one dated turn per chat', async (t) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-recent-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
+  const root = join(home, 'chats');
+  mkdirSync(root);
+  const chats = Array.from({ length: 103 }, (_, i) => ({
+    uuid: 'chat-' + i,
+    chat_messages: [
+      { uuid: 'old', sender: 'human', text: 'Earlier', created_at: '2025-12-02T12:00:00Z' },
+      { uuid: 'new', sender: 'human', text: 'Later', created_at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString() },
+      { uuid: 'reply', sender: 'assistant', text: 'Reply', created_at: '2026-02-01T00:00:00Z' },
+      { uuid: 'undated', sender: 'human', text: 'Missing date' },
+    ],
+  }));
+  writeFileSync(join(root, 'conversations.json'), JSON.stringify(chats));
+  const scope = { account: 'example', project: 'project', workspace: 'test' };
+  const source = {
+    ...scope, root, provider: 'claude', surface: 'web', key: 'source', approved: true,
+    folder: true, allow: chats.map((c) => c.uuid), exclude: [],
+  };
+  writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources: [source] }), { mode: 0o600 });
+  execFileSync(process.execPath, [entry, 'sync'], { env });
+  const client = new Client({ name: 'fixture', version: '1' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'serve'], env }));
+  t.after(() => client.close());
+  const recent = async (args: object) => {
+    const reply = await client.callTool({ name: 'recent', arguments: { ...scope, role: 'user', ...args } });
+    assert(!reply.isError);
+    return JSON.parse(reply.content[0].text);
+  };
+  const page = await recent({ limit: 3 });
+  assert.equal(page.total, chats.length);
+  assert.deepEqual(page.results.map((r) => r.conversation), ['chat-102', 'chat-101', 'chat-100']);
+  assert.equal((await recent({ to: '2025-12-31' })).results[0].originalMessage, 'old');
+  assert.equal((await recent({ role: 'assistant' })).results[0].originalMessage, 'reply');
+  const args = { ...scope, turn: page.results[0].turn, radius: 1 };
+  const expand = async (name: string) =>
+    JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const expanded = await expand('context');
+  assert.deepEqual(expanded, await expand('search'));
+  assert.deepEqual(expanded.results.map((r) => r.originalMessage), ['old', 'new', 'reply']);
 });

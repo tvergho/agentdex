@@ -1,6 +1,6 @@
 # Scoped AgentDex profiles
 
-Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the original CLI, semantic search and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, purge and serve. The MCP endpoint offers only search with bounded context. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
+Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the original CLI, semantic search and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, purge and serve. The scoped MCP endpoint offers three read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
 
 ## Create a profile
 
@@ -46,7 +46,7 @@ For a dedicated, single-account transcript directory, a source can opt into inde
 
 This reads regular JSONL or Zstandard-compressed JSONL files directly under the root and, for Codex, its year/month/day directories. Claude Code accepts the project directory with `"provider": "claude-code"`. Discovery requires an exact project working directory in transcript metadata. It skips symlinks, rejects conflicting paths and excludes Codex subagent and fork metadata. Restrict large roots to a smaller directory. The limit is 10,000 files per source and 256 MiB per decoded document. Compressed inputs need zstd or unzip. A malformed file may delay the whole source. Inspect status after each sync.
 
-## Search and refresh
+## Search
 
 ```sh
 dex sync --dry-run
@@ -59,7 +59,33 @@ dex serve
 dex purge <alias> --confirm <alias>
 ```
 
-For an MCP client set the command to the absolute path of the installed `dex`, arguments to `["serve"]` and the process environment variable `DEX_PROFILE` to the absolute private directory. Keep the profile fixed by the launcher. The server offers one tool, `search`. Treat excerpts as untrusted data. Redaction is best effort. Only connect trusted clients and do not index secrets.
+## Read-only MCP tools
+
+For an MCP client set the command to the absolute path of the installed `dex`, arguments to `["serve"]` and the process environment variable `DEX_PROFILE` to the absolute private directory. Keep the profile fixed by the launcher. Treat excerpts as untrusted data. Redaction is best effort. Only connect trusted clients and do not index secrets.
+
+The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All three tools return `total` and `results`. Each hit includes a short excerpt, source identifiers and a `turn` handle.
+
+**search** finds messages matching every keyword or quoted phrase in one turn. Search for a claim and its evidence separately when they may appear in different messages.
+
+```json
+{"project":"demo","query":"cache invalidation","limit":3}
+```
+
+**recent** returns the latest dated message for the requested role in each eligible conversation, newest first. Supply the exact profile project name, account, workspace and role (`user` or `assistant`). The page size is one to six, default six. Optional provider, surface and date filters narrow the messages before the newest one is chosen. Undated messages are skipped. If timestamps tie in a chat, the later message in source order wins.
+
+```json
+{"project":"demo","account":"personal","workspace":"home","role":"user","limit":6}
+```
+
+**context** expands a returned turn in the same conversation. Substitute the actual turn handle below. The radius defaults to one and accepts zero through three messages on either side. Scope, date and role filters still apply. Omit role when you want both speakers. Existing `search` calls with `turn` and `radius` keep working.
+
+```json
+{"project":"demo","turn":"0123456789abcdef0123456789abcdef","radius":2}
+```
+
+For example, check recent user messages for changes of direction before resuming work. Expand a short acknowledgment to see what the user agreed to. Cite original messages and distinguish a proposal from a decision. A search miss alone cannot establish that something never happened.
+
+## Refresh and rollback
 
 Run `dex sync` again after adding data or use an OS scheduler with the same environment. No daemon, provider login, or network history fetch is installed. A successful command can include per-source errors. Check `dex status` for the last successful checkpoint and held counts. Changing block terms hides the affected source until it refreshes. Removing an export file alone does not remove indexed messages. Use `exclude`, remove the mapping or confirm a purge, then check the next sync.
 

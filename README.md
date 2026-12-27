@@ -6,7 +6,7 @@
 
 agentdex indexes conversations from AI coding assistants (Cursor, Claude Code, Codex, OpenCode) into a local database with full-text and semantic search. Find that conversation where you debugged that tricky auth issue, correlate git commits to AI sessions, or analyze your coding patterns.
 
-## Scoped keyword search in v0.5
+## Scoped search in v0.6
 
 Use a private profile to search selected projects, accounts and local chat exports without generating embeddings. Both the CLI and the read-only MCP server use the same search, with filters applied before pagination. Hits include short excerpts and references to original turns.
 
@@ -19,7 +19,9 @@ dex sync
 dex search '"cache invalidation"' --project demo
 ```
 
-See the [profile guide](https://github.com/tvergho/agentdex/blob/v0.5.0/docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
+Run `dex serve` with the same profile to expose three read-only MCP tools. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. No additional setup or reindex is required for an existing scoped profile.
+
+See the [profile guide](https://github.com/tvergho/agentdex/blob/v0.6.0/docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
 
 ## Features
 

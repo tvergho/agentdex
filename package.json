@@ -1,6 +1,6 @@
 {
   "name": "agentdex",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Local search for AI coding conversations and approved chat exports, with optional scoped profiles and read-only MCP search",
   "type": "module",
   "license": "MIT",
