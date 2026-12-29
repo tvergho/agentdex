@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { extractFeed, files, reviewExports, type Feed } from '../../adapters/scoped';
 import { createDeterministicId as hash } from '../../adapters/utils';
-import { config, status, lookup, permitted, previous, type State } from '../../db/scoped';
+import { browse, config, status, lookup, permitted, previous, type State } from '../../db/scoped';
 import { closeConnection, connect, rebuildFtsIndex } from '../../db';
 import { conversationRepo, messageRepo, syncStateRepo } from '../../db/repository';
 import type { NormalizedConversation } from '../../adapters/types';
@@ -200,6 +200,9 @@ export function scoped(program: Command) {
     if (!f) throw Error('Unknown source');
     print(reviewExports(f, keyword));
   });
+  for (const tool of ['conversations', 'messages', 'events'] as const) {
+    program.command(tool + ' [json]').action(async (json = '{}') => print(await browse(home, tool, JSON.parse(json))));
+  }
   const search = program.command('search [terms...]').option('--distinct');
   for (const key of [
     'account',
@@ -214,7 +217,7 @@ export function scoped(program: Command) {
     'limit',
     'turn',
     'radius',
-    'conversation',
+    'conversation', 'chat', 'branch', 'exclude', 'require', 'near', 'then', 'thenRole', 'within', 'view', 'groupBy',
     'match',
     'combine',
     'order',

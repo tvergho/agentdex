@@ -1,3 +1,4 @@
+import { codingEvents, type CodingEvent } from './coding-events';
 import { z } from 'zod';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync, realpathSync } from 'node:fs';
@@ -20,6 +21,7 @@ export const Feed = z
     instance: label.optional(),
     id: z.string().min(1).optional(),
     approved: z.literal(true),
+    codingEvents: z.literal(true).optional(),
     folder: z.boolean().default(false),
     discover: z.boolean().default(false),
     // Exact per-conversation allowlist for mixed exports and native databases.
@@ -29,6 +31,7 @@ export const Feed = z
     cwd: z.string().optional(),
   })
   .strict()
+  .refine(f => !f.codingEvents || f.provider === 'codex', 'codingEvents requires Codex')
   .refine(
     (f) => !f.discover || (
       ['codex', 'claude-code'].includes(f.provider) && !f.folder && !f.id && !f.allow.length &&
@@ -42,7 +45,7 @@ export const Profile = z
   .strict()
   .refine((p) => new Set(p.sources.map((s) => s.key)).size === p.sources.length, 'duplicate key');
 // Invalidate previously published turns immediately when quarantine rules change.
-export const policy = (f: Feed) => hash(JSON.stringify([f.discover, f.blockTerms]));
+export const policy = (f: Feed) => hash(JSON.stringify([f.discover, f.blockTerms, ...(f.codingEvents ? ['events-v1'] : [])]));
 
 type Turn = {
   id: string;
@@ -53,7 +56,7 @@ type Turn = {
   branch?: string;
   ref?: string;
 };
-type RecordSet = { id: string; turns: Turn[]; nativeId?: string; branch?: string; blocked?: boolean };
+type RecordSet = { events?: CodingEvent[]; id: string; turns: Turn[]; nativeId?: string; branch?: string; blocked?: boolean };
 export type Batch = { rows: NormalizedConversation[]; removed: string[]; held: number };
 const hidden = (feed: Feed, text: string) =>
   feed.blockTerms.some((term) => text.toLowerCase().includes(term.toLowerCase()));
@@ -135,6 +138,7 @@ export function normalizeFeed(f: Feed, sets: RecordSet[]): Batch {
       instance: f.instance,
       nativeId: item.nativeId,
       turns: {},
+      events: f.codingEvents ? item.events : undefined,
     };
     const messages: Message[] = [];
     for (const t of item.turns) {
@@ -186,6 +190,8 @@ export function normalizeFeed(f: Feed, sets: RecordSet[]): Batch {
 
 function transcript(f: Feed, raw: string): RecordSet[] {
   const turns: Turn[] = [];
+  const events: CodingEvent[] = [];
+  const commands = new Map<string, string>();
   let id = '',
     branch = '',
     blocked = false,
@@ -210,6 +216,13 @@ function transcript(f: Feed, raw: string): RecordSet[] {
         if ((f.cwd && p.cwd !== f.cwd) || excluded(p) || p.history_mode === 'ephemeral') blocked = true;
       }
       if (f.discover && x.type === 'turn_context' && p?.cwd && p.cwd !== f.cwd) blocked = true;
+      if (f.codingEvents && x.type === 'response_item' && p && (!p.recipient || p.recipient === 'all')) {
+        if (excluded(p)) blocked = true;
+        for (const event of codingEvents(p, 'L' + (i + 1), stamp(x.timestamp), commands)) {
+          if ([event.command, event.file, event.callId].some(v => v && (hidden(f, v) || clean(v) !== v))) blocked = true;
+          else events.push(event);
+        }
+      }
       if (x.type !== 'response_item' || p?.type !== 'message' || (p.recipient && p.recipient !== 'all'))
         continue;
       turns.push({
@@ -240,7 +253,7 @@ function transcript(f: Feed, raw: string): RecordSet[] {
   if (f.discover && !id && !turns.length) return [];
   if (f.discover && !matched) blocked = true;
   check(id && (!f.id || f.id === id));
-  return [{ id, turns, branch, blocked }];
+  return [{ id, turns, branch, blocked, events }];
 }
 
 // Export readers accept structured text only. Never flatten tools or download files.

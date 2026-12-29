@@ -1,6 +1,6 @@
 # Scoped AgentDex profiles
 
-Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, purge and serve. The scoped MCP endpoint offers three read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
+Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, conversations, messages, events, purge and serve. The scoped MCP endpoint offers six read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
 
 ## Create a profile
 
@@ -66,7 +66,57 @@ dex purge <alias> --confirm <alias>
 
 For an MCP client set the command to the absolute path of the installed `dex`, arguments to `["serve"]` and the process environment variable `DEX_PROFILE` to the absolute private directory. Keep the profile fixed by the launcher. Treat excerpts as untrusted data. Redaction is best effort. Only connect trusted clients and do not index secrets.
 
-The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All three tools return `total` and `results`. Each hit includes a short excerpt, source identifiers and a `turn` handle.
+The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All six tools return `total` and `results`. Full search results include a short excerpt, source identifiers and a `turn` handle.
+
+### Discover and read without guessing a keyword
+
+Start with `conversations`. Pass `{}` to list approved chats by last update, newest first. Restrict by project, provider, account, workspace, surface, exact session Git branch, last-update dates, or minMessages and maxMessages. Set preview to true for 120 characters of the first indexed message. The default list is metadata only. `chat` is an opaque scoped handle. `conversation` is the original ID and can collide across sources.
+
+```json
+{"project":"demo","branch":"fix/parser","preview":true,"limit":10}
+```
+
+Use `messages` to jump directly to one position or an inclusive range. Numbering starts at one and counts the indexed user and assistant messages in stored order. Source line numbers, tool events and excluded content do not count. Positions can change after refresh. Cite original IDs. For a single message set both endpoints to the same number. Use order newest with limit for the tail. If a branch or original message ID uniquely selects a chat it works without a handle. Ambiguous lookups require the chat handle. Use context for long excerpts.
+
+```json
+{"conversation":"session-17","fromNumber":47,"toNumber":47}
+```
+
+```json
+{"originalMessage":"msg-18","radius":3}
+```
+
+These tools and events return a generation and, when applicable, nextOffset. Pass that generation and the next offset to continue. If the indexed snapshot changed, restart. Permissions are checked on each request, so narrowing the profile can also change a page. Messages returns up to 20 items by default. Other lists default to six. A page is at most 20. The same operations work in the scoped CLI with one JSON argument, for example `dex messages '{"conversation":"session-17","fromNumber":3,"toNumber":8}'`.
+
+### Combine evidence and control output size
+
+```json
+{"query":"retry_limit","match":"identifier","role":"user","exclude":"mock sandbox","then":"tests passed","thenRole":"assistant","within":4,"view":"compact"}
+```
+
+This search finds each matching user turn whose next four indexed messages include a matching assistant reply in the same conversation. It returns the nearest qualifying reply in `following`. The default distance is five and the maximum is 100. Intermediate messages from either role count. Date restrictions apply to both endpoints. All later terms must occur together. This is an ordered match, with no implication of causation or parentage. A stored session may include multiple conversation paths.
+
+```json
+{"query":"checksum rollback","near":24,"require":"release","exclude":"mock","groupBy":"day"}
+```
+
+Near requires all query terms to have an occurrence within the given maximum distance between their starts, in UTF-16 units. Require adds mandatory terms anywhere in the first message. Exclude vetoes the first message when any exclusion matches. The same literal or identifier mode applies to these terms. Use double quotes to group a phrase. Search and recent accept `view` of full, compact, ids or count. The last returns an empty page and an exact total. Search groupBy returns counts for project, provider, branch, day, role or chat after distinct selection. Null means unknown. The total counts matches, groups counts buckets. Use offset to page recent results six at a time. Conversation and message filters use exact IDs, never SQL fragments.
+
+### Opt-in structured tool evidence
+
+For an approved Codex JSONL feed only, set `"codingEvents":true` in that feed and run scoped sync. Changing this permission invalidates the old feed's visibility until refreshed. An unchanged profile continues without tool records. This setting includes extra metadata in the local snapshot. Use only for sources where those fields are appropriate.
+
+```json
+{"kind":"patch","file":"src/parser.ts","order":"oldest"}
+```
+
+```json
+{"conversation":"session-17","kind":"exit","command":"pytest","exitCode":0}
+```
+
+Events represents supported Codex response items. Patch records describe requested relative paths from apply_patch headers. Command records retain an allowlisted leading executable from exec_command. Exit records require a prior recognized command and a process exit header. Match command and exit on chat plus callId. A patch uses its own call ID. Use reference for the original line. Neither a request nor an exit code proves a patch landed, a particular test ran or a change was deployed. Arguments, diff bodies and result text are omitted. Paths and call IDs may themselves be sensitive. Shell wrappers, absolute paths, nonstandard output, other providers, and unsupported names can leave gaps. Compare coveredChats to selectedChats. Coverage denotes opted-in chats, not complete tool traces.
+
+### Search, recent and context
 
 **search** finds messages matching every keyword or quoted phrase in one turn. Search for a claim and its evidence separately when they may appear in different messages.
 

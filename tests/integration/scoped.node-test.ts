@@ -88,7 +88,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
     JSON.parse((await client.callTool({ name: 'search', arguments: args })).content[0].text);
   assert.equal(client.getServerVersion()?.version, version);
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name), ['search', 'recent', 'context']);
+  assert.deepEqual(tools.map((tool) => tool.name), ['conversations', 'messages', 'events', 'search', 'recent', 'context']);
   assert(tools.every((tool) => tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint));
   const read = async (name: string, args: object) => {
     const response = await client.callTool({ name, arguments: args });
@@ -96,6 +96,25 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
     return JSON.parse(response.content[0].text);
   };
   const scope = { project: 'right', account: 'one', workspace: 'test', role: 'user' };
+  assert.equal((await read('conversations', {})).total, 3);
+  assert((await client.callTool({name: 'messages', arguments: {conversation: 'same'}})).isError);
+  const list = await read('conversations', {account:'one', minMessages:2, limit:1});
+  assert.equal(list.total, 1);
+  const chat = list.results[0].chat;
+  const slice = await read('messages', {chat, fromNumber: 55, toNumber: 70, limit: 2, offset: 1});
+  assert.deepEqual(slice.results.map((r) => r.number), [56, 57]);
+  assert.equal(slice.total, 16);
+  const window = await read('messages', {chat, originalMessage:'30',radius:9});
+  assert.equal(window.results.length,19);
+  assert.equal(window.results[9].originalMessage,'30');
+  assert.equal((await read('conversations',{preview:true,minMessages:10})).results[0].preview,'needle');
+  assert.equal(slice.nextOffset, 3);
+  assert.equal((await read('messages', {chat, account:'two'})).total, 0);
+  assert.equal((await read('messages', {chat, originalMessage:'0', radius:2})).total, 3);
+  assert.equal((await read('messages', {chat, order:'newest', limit:1})).results[0].number,420);
+  assert.equal((await read('messages', {chat, fromNumber:421})).total,0);
+  assert((await client.callTool({name:'messages', arguments:{chat, generation:'stale'}})).isError);
+  assert.equal((await read('events', {})).coveredChats,0);
   const recent = await read('recent', scope);
   assert.equal(recent.total, 1);
   assert(!JSON.stringify(recent).includes('abc123'));
@@ -147,6 +166,8 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal((await call({ query: 'another' })).total, 1);
   sources[1]!.exclude.push('same');
   cfg();
+  assert.equal((await read('messages', {project:'right', conversation:'same'})).total,0);
+  assert.equal((await read('conversations', {project:'right'})).total,0);
   assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
   assert.equal((await read('recent', scope)).total, 0);
   assert.equal((await read('context', expansion)).total, 0);
@@ -381,6 +402,7 @@ test('recent ranks across batches and filters before selecting one dated turn pe
   }
   const page = await recent({ limit: 3 });
   assert.equal(page.total, chats.length);
+  assert.equal((await recent({limit:1,offset:2})).results[0].conversation,page.results[2].conversation);
   assert.deepEqual(page.results.map((r) => r.conversation), ['chat-514', 'chat-513', 'chat-512']);
   assert.equal((await recent({ to: '2025-12-31' })).results[0].originalMessage, 'old');
   assert.equal((await recent({ role: 'assistant' })).results[0].originalMessage, 'reply');
@@ -390,4 +412,75 @@ test('recent ranks across batches and filters before selecting one dated turn pe
   const expanded = await expand('context');
   assert.deepEqual(expanded, await expand('search'));
   assert.deepEqual(expanded.results.map((r) => r.originalMessage), ['old', 'new', 'reply']);
+});
+
+test('sequences, projections, proximity and opt-in Codex events obey the profile', async t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-sequences-'));
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
+  const source = {key:'one', provider:'codex', account:'demo', workspace:'lab', project:'app',
+    surface:'cli', root:join(home,'one.jsonl'), cwd:'/demo', id:'a', approved:true};
+  const set = (fields: object) => writeFileSync(join(home,'profile.json'),
+    JSON.stringify({version:1,sources:[{...source,...fields}]}),{mode:0o600});
+  const msg = (id:string,role:string,content:string) => ({type:'message',id,role,content});
+  const payloads = [
+    msg('ask','user','red long distance here red blue'),
+    msg('other','user','red blue mock'),
+    msg('answer','assistant','green'),
+    {type:'custom_tool_call',name:'apply_patch',call_id:'edit',input:'*** Update File: x.ts\n+HIDDEN'},
+    {type:'function_call',name:'exec_command',call_id:'check',arguments:'{"cmd":"pytest HIDDEN"}'},
+    {type:'function_call_output',call_id:'check',output:'Process exited with code 0\nOutput:\nHIDDEN'},
+    {type:'function_call_output',call_id:'missing',output:'Process exited with code 1'},
+    {type:'function_call',name:'exec_command',call_id:'custom',arguments:'{"cmd":"HIDDEN"}'},
+    msg('ask2','user','red'),
+  ];
+  const records = [{type:'session_meta',payload:{id:'a',cwd:'/demo',git:{branch:'release'}}},
+    ...payloads.map(payload=>({type:'response_item',payload,timestamp:'2026-01-01T10:00:00Z'}))];
+  writeFileSync(source.root,records.map(r=>JSON.stringify(r)).join('\n'));
+  const sync = () => execFileSync(process.execPath,[entry,'sync'],{env});
+  set({});
+  sync();
+  const client = new Client({ name:'fixture', version:'1' });
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve'],env}));
+  t.after(()=>client.close());
+  const call = async (name:string,args:object) => {
+    const reply=await client.callTool({name,arguments:args});
+    assert(!reply.isError);
+    assert(!JSON.stringify(reply).includes('HIDDEN'));
+    return JSON.parse(reply.content[0].text);
+  };
+  assert.equal((await call('events',{})).coveredChats,0);
+  set({codingEvents:true});
+  sync();
+  const seq={query:'red',role:'user',then:'green',thenRole:'assistant',within:2,exclude:'mock'};
+  const pairs=await call('search',seq);
+  assert.equal(pairs.total,1);
+  assert.equal(pairs.results[0].following.originalMessage,'answer');
+  assert.equal((await call('search',{...seq,within:1})).total,0);
+  assert.equal((await call('search',{...seq,thenRole:'user'})).total,0);
+  assert.equal((await call('search',{...seq,branch:'wrong'})).total,0);
+  const ids=await call('search',{query:'red blue',near:4,exclude:'mock',view:'ids'});
+  assert.equal(ids.total,1);
+  assert.equal((await call('search',{query:'red blue',near:4,require:'distance'})).total,1);
+  assert.equal((await call('messages',{branch:'release',fromNumber:2,toNumber:2})).results[0].originalMessage,'other');
+  assert.equal((await call('messages',{originalMessage:'answer'})).results[0].number,3);
+  assert(!('excerpt' in ids.results[0]));
+  assert.equal((await call('search',{query:'red blue',near:3})).total,0);
+  assert.deepEqual((await call('search',{query:'red',view:'count'})),{total:3,results:[]});
+  assert.deepEqual((await call('search',{query:'red',groupBy:'branch'})).results,[{key:'release',count:3}]);
+  assert.equal((await call('messages',{conversation:'a'})).total,4);
+  const events=await call('events',{order:'oldest'});
+  assert.equal(events.coveredChats,1);
+  assert.deepEqual(events.results.map(e=>e.kind),['patch','command','exit']);
+  assert.equal((await call('events',{exitCode:0})).results[0].callId,'check');
+  assert.equal((await call('events',{file:'x.ts'})).total,1);
+  assert.equal((await call('events',{project:'wrong'})).total,0);
+  set({codingEvents:true,exclude:['a']});
+  assert.equal((await call('events',{})).total,0);
+  set({});
+  assert.equal((await call('events',{})).total,0);
+  sync();
+  assert.equal((await call('events',{})).coveredChats,0);
+  assert.equal((await call('messages',{conversation:'a'})).total,4);
 });

@@ -1,3 +1,4 @@
+import { CodingEvent } from '../adapters/coding-events';
 import { z } from 'zod';
 
 // Source constants - single source of truth for valid source IDs
@@ -80,6 +81,7 @@ export const SourceRef = z.object({
   scope: z.object({
     account: z.string(), workspace: z.string(), surface: z.string(), root: z.string(),
     key: z.string(), policy: z.string().optional(), instance: z.string().optional(), nativeId: z.string().optional(),
+    events: z.array(CodingEvent).optional(),
     turns: z.record(z.object({ originalId: z.string(), parent: z.string().optional(),
       reference: z.string(), branch: z.string().optional() })),
   }).optional(),

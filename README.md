@@ -19,7 +19,7 @@ dex sync
 dex search '"cache invalidation"' --project demo
 ```
 
-Run `dex serve` with the same profile to expose three read-only MCP tools. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. No additional setup or reindex is required for an existing scoped profile.
+Run `dex serve` with the same profile to expose six read-only MCP tools. Start with `conversations` to browse without keywords. Use `messages` for numbered ranges and native IDs, and `events` for opt-in Codex tool metadata. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. No additional setup or reindex is required for an existing scoped profile.
 
 See the [profile guide](docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
 
