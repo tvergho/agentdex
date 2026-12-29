@@ -21,10 +21,12 @@ function matchStart(text: string, find: string, substring: boolean) {
   return offset;
 }
 
-export function messageWindow(text: string, opts: { find?: string; substring?: boolean; start?: number }) {
+export function messageWindow(text: string, opts: { find?: string; substring?: boolean; start?: number; auto?: boolean }) {
   const length = text.length;
   const paging = opts.start !== undefined;
-  const size = paging ? 2048 : 320;
+  // The cleaned string is already available. Coalesce contiguous pages
+  // before slicing so there is one scoped lookup and one copy of each unit.
+  const size = paging ? 2048 * (opts.auto ? 6 : 1) : 320;
   const match = !paging && opts.find && length > size
     ? matchStart(text, opts.find, !!opts.substring) : 0;
   const desired = opts.start ?? match - Math.floor((size - (opts.find?.length ?? 0)) / 2);

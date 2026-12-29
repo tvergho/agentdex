@@ -239,10 +239,30 @@ Build with a compatible Node version and the matching better-sqlite3 ABI. Run bu
 
 #### Reading past the preview
 
-Message rows and neighbors include a stable scoped `turn` and a `truncated` flag. When clipped, `start` and `length` refer to the full cleaned text in UTF-16 units. A clipped preview can omit a prefix, even when no `nextStart` is present. Use a turn request with start zero to read from the beginning. Each page returns up to 2048 units. Concatenate only the page text. Continue with the returned `nextStart` until absent, without incrementing it yourself. A split surrogate boundary is moved back to include the full character.
+Previews show up to 320 UTF-16 units. Check `truncated`, then send the stable scoped `turn` once with no start. The server combines up to six contiguous pages (12,288 units) in a single read. Pin the generation from discovery if the exact snapshot matters.
 
 ```json
-{"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef","start":0}]}
+{"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef"}]}
 ```
 
-Copy the outer generation from the search to pin later calls to that snapshot. If omitted, each call uses the current snapshot. All lookups reapply the current profile and shared scope. Unavailable turns, conflicting request fields and stale pinned snapshots fail the batch. Reissue the search after a refresh. A turn is a navigation handle. Continue to cite native message IDs.
+If the returned message row has a `cursor`, send it as the only field of the next request. Concatenate the returned text until the cursor is absent. No offset arithmetic is needed. A cursor records a generation, turn and position. It does not grant access. Every call checks current scope and exclusions. A missing turn, stale generation or conflicting field fails the batch. Repeat the search after a refresh. Keep citing native message IDs.
+
+```json
+{"requests":[{"cursor":"<copy returned cursor here>"}]}
+```
+
+For manual random access, `{"turn":"<handle>","start":0}` still selects a single 2,048-unit page. Continue manually with its `nextStart` or switch to automatic continuation with its cursor. Offsets refer to the cleaned UTF-16 text. Boundaries back up if needed to avoid splitting a surrogate pair.
+
+#### Shared passages
+
+Overlapping text for the same turn within a batch can be returned once in the top-level `passages` array. This includes previews, tails, neighbors and turn reads. Results keep their original order, citation fields and pagination metadata. Text and tail cells are strings or zero-based references into a shared passage. Resolve a reference before concatenating pages.
+
+```js
+function readCell(response, cell) {
+  if (cell == null || typeof cell === 'string') return cell;
+  const { passage, offset, length } = cell;
+  return response.passages[passage].text.slice(offset, offset + length);
+}
+```
+
+Small overlaps stay inline when the estimated reference cost exceeds the savings. Distinct turns remain distinct even if the wording is identical. No references depend on earlier calls.

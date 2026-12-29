@@ -652,7 +652,7 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
     JSON.stringify({version:1,sources:[{key:'test',provider:'codex',account:'demo',workspace:'lab',
       project:'app',surface:'cli',root,cwd:'/demo',id:'a',approved:true,exclude}]}),{mode:0o600});
   const text = 'İ '.repeat(1023)+' 🎨 '+ 'before '.repeat(100) + 'keep 53 hours only ' +
-    'after '.repeat(600) + 'api_key=HIDDEN final correction';
+    'after '.repeat(2120) + 'api_key=HIDDEN final correction';
   const lines = [{type:'session_meta',payload:{id:'a',cwd:'/demo'}},
     ...[text,'short reply'].map((content,i)=>({type:'response_item',timestamp:'2026-01-01T10:00:00Z',
       payload:{type:'message',id:'native'+i,role:i?'assistant':'user',content}}))];
@@ -670,10 +670,14 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
     return JSON.parse(reply.content[0].text);
   };
   const first = (table:any) => Object.fromEntries(table.columns.map((key:string,i:number)=>[key,table.rows[0][i]]));
-  const {generation,results} = await read(['3 hours',{find:'3 hours',substring:true},'53 hours',{find:'short reply',around:1}]);
+  const {generation,results,passages} = await read(['3 hours',{find:'3 hours',substring:true},'53 hours',{find:'short reply',around:1}]);
   assert.equal(results[0].total,0);
   const hit=first(results[2]);
-  assert.match(first(results[1]).text,/keep 53 hours only/);
+  const resolveText = (value:any, blocks:any[]) => typeof value === 'string' ? value
+    : blocks[value.passage].text.slice(value.offset,value.offset+value.length);
+  assert.match(resolveText(first(results[1]).text,passages),/keep 53 hours only/);
+  hit.text=resolveText(hit.text,passages);
+  hit.tail=resolveText(hit.tail,passages);
   assert.match(hit.text,/keep 53 hours only/);
   assert.equal(hit.text,text.slice(hit.start,hit.nextStart));
   assert.equal(hit.originalMessage,'native0');
@@ -692,10 +696,37 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
     start=row.nextStart;
   }
   assert.equal(joined,text.replace('api_key=HIDDEN','[redacted]'));
+  const full=text.replace('api_key=HIDDEN','[redacted]');
+  const auto=first((await read([{turn}])).results[0]);
+  assert.equal(auto.text,full.slice(0,12288));
+  assert.equal(auto.nextStart,12288);
+  const cursor=auto.cursor;
+  const rest=first((await read([{cursor}])).results[0]);
+  assert.equal(rest.start,auto.nextStart);
+  assert.equal(rest.cursor,undefined);
+  assert.equal(auto.text+rest.text,full);
+  assert((await call([{cursor,start:0}])).isError);
+  assert((await call([{cursor}],{generation:'stale'})).isError);
+  assert((await call([{cursor}],{account:'different'})).isError);
+  assert((await call([{cursor:'gen-abc:'+turn+':0'}])).isError);
+  assert((await call([{cursor:'bad'}])).isError);
+  const offsets=[1024,0,1024,2500,11000];
+  const mixed=await read(offsets.map(start=>({turn,start})));
+  assert.equal(mixed.passages.length,1);
+  assert.equal(mixed.passages[0].text,full.slice(0,4548));
+  for (const [i,start] of offsets.entries()) {
+    const row=first(mixed.results[i]);
+    const single=first((await read([{turn,start}])).results[0]);
+    assert.equal(resolveText(row.text,mixed.passages),single.text);
+    assert.equal(row.nextStart,single.nextStart);
+  }
+  const again=first((await read([{turn}])).results[0]);
+  assert.equal(again.text,auto.text);
   for (const request of [{turn,find:'query'},{start:1},{turn,start:-1},{turn:'bad'}])
     assert((await call([request])).isError);
   for (const scope of [{generation:'stale'},{account:'other'},{workspace:'elsewhere'}])
     assert((await call([{turn}],scope)).isError);
   profile(['a']);
+  assert((await call([{cursor}])).isError);
   assert((await call([{turn}])).isError);
 });

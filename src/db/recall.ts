@@ -1,11 +1,13 @@
 import { z } from 'zod';
 import { compose, PlanError } from './compose';
+import { sharePassages } from './recall-passages';
 import { messageWindow } from './message-window';
 import { browse, Query } from './scoped';
 
 const term = z.string().trim().min(1).max(256);
 const positive = z.number().int().positive().max(1_000_000);
 const request = z.object({
+  cursor: z.string().max(192).regex(/^gen-[0-9a-f-]+:[a-f0-9]{32}:[0-9]{1,15}$/).optional(),
   turn: Query.shape.turn,
   start: Query.shape.start,
   find: term.optional(), substring: z.boolean().optional(), exclude: term.optional(),
@@ -31,6 +33,16 @@ function table(rows: Row[]) {
 }
 
 async function run(home: string, scope: Scope, q: Request, generation?: string) {
+  // A cursor is a position, never an access grant. Compose still checks
+  // the caller's current scope and the pinned snapshot on every read.
+  const auto = q.start === undefined;
+  if (q.cursor) {
+    if (Object.keys(q).length !== 1) throw new PlanError('Use cursor alone.');
+    const [snapshot, turn, start] = q.cursor.split(':');
+    if (generation && generation !== snapshot) throw new PlanError('Snapshot changed. Search again.');
+    generation = snapshot;
+    q = {turn, start:Number(start)};
+  }
   const { session: conversation, branch, limit = 8, offset = 0 } = q;
   const filters = { ...scope, conversation, branch, generation };
   const page = { ...filters, limit, offset };
@@ -41,9 +53,11 @@ async function run(home: string, scope: Scope, q: Request, generation?: string) 
     const data = await compose(home, { ...filters, limit: 1, plan: {
       where: [{field:'turn', value:q.turn}],
       select: ['conversation','provider','number','role','originalMessage','date','turn','text'],
-    } }, text => messageWindow(text, { start: q.start ?? 0 }));
+    } }, text => messageWindow(text, { start: q.start ?? 0, auto }));
     if (data.total !== 1) throw new PlanError('Turn unavailable in this scope. Search again.');
     const {results, ...info} = data;
+    const row = results[0]!;
+    if (row.nextStart !== undefined) row.cursor = [data.generation, q.turn, row.nextStart].join(':');
     return { ...info, ...table(results) };
   }
   if (q.events || q.file) {
@@ -111,5 +125,6 @@ export async function recall(home: string, args: unknown) {
     generation = version;
     results.push(answer);
   }
-  return {generation, total:results.length, results};
+  const passages = sharePassages(results);
+  return {generation, total:results.length, results, ...(passages.length ? {passages} : {})};
 }
