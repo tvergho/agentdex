@@ -21,7 +21,7 @@ dex search '"cache invalidation"' --project demo
 
 Run `dex serve` with the same profile to expose seven read-only MCP tools. Start with `conversations` to browse without keywords. Use `messages` for numbered ranges and native IDs, and `events` for opt-in Codex tool metadata. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. Use `query` to filter, rank, check for missing replies and aggregate across chats. Scoped sync writes SQLite FTS5 snapshots. Existing scoped LanceDB snapshots support the six earlier tools until the next sync upgrades them. Keep a private copy before upgrading.
 
-See the [profile guide](docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
+Scoped MCP now uses brief responses by default. Pass a session ID directly to `search`, or use `context` with `tail: 512` to read the end of a long turn. Use `view: "full"` for per-hit paths. See the [profile guide](docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
 
 ## Features
 

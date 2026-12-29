@@ -204,7 +204,7 @@ export function scoped(program: Command) {
     'match',
     'combine',
     'order',
-    'start',
+    'start', 'tail',
   ])
     search.option('--' + key + ' <value>');
   search.action(async (terms: string[], opts) =>

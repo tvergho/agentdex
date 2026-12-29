@@ -66,7 +66,31 @@ dex purge <alias> --confirm <alias>
 
 For an MCP client set the command to the absolute path of the installed `dex`, arguments to `["serve"]` and the process environment variable `DEX_PROFILE` to the absolute private directory. Keep the profile fixed by the launcher. Treat excerpts as untrusted data. Redaction is best effort. Only connect trusted clients and do not index secrets.
 
-The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All six tools return `total` and `results`. Full search results include a short excerpt, source identifiers and a `turn` handle.
+The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All seven tools return `total` and `results`. Full search results include a short excerpt, source identifiers and a `turn` handle.
+
+### Scoped response changes in 0.7.0-rc.4
+
+A bare, unquoted `search` query equal to an approved native conversation ID or scoped chat handle now returns `kind: "conversations"` with chat metadata. Use the returned `chat` in `messages` to navigate or alongside keywords in `search`. If the same ID occurs in two accounts, both authorized chat handles appear. There is no automatic choice between them. To search for text that happens to be an ID, quote it or specify `match: "substring"`. This shortcut is case-sensitive and applies within your scope and branch. Explicit chat or conversation filters, role or date filters, text constraints, grouping, distinct, ids and count keep message search semantics.
+
+```json
+{"query":"session-17"}
+```
+
+```json
+{"query":"\"session-17\""}
+```
+
+Scoped MCP defaults to `view: "brief"` for search, recent, context and messages. Search keeps provider, project, account, workspace, date, role and native IDs. Non-center excerpts use up to 192 UTF-16 units. On a single-chat messages page the shared chat identity appears once under `source`. Each message retains its number, originalMessage, turn, role, date and excerpt. Use `view: "full"` to include paths or `view: "compact"` for the previous messages row format. The scoped CLI keeps its prior view defaults. Existing consumers that assume paths or per-row chat IDs should set an explicit view before switching.
+
+For the end of a long turn use `context` with `tail` and the returned handle. The same option works with `search` plus `turn` or the scoped CLI. Specify 1–2048 UTF-16 units. The slice includes the complete first character if it straddles the boundary. Only the center turn is sliced from the end. Set radius zero to omit neighbors. The tail comes from cleaned text. Do not combine tail with start, ids or count.
+
+```json
+{"turn":"0123456789abcdef0123456789abcdef","radius":0,"tail":512}
+```
+
+```sh
+dex search --turn 0123456789abcdef0123456789abcdef --radius 0 --tail 512
+```
 
 ### Discover and read without guessing a keyword
 
@@ -100,7 +124,7 @@ This search finds each matching user turn whose next four indexed messages inclu
 {"query":"checksum rollback","near":24,"require":"release","exclude":"mock","groupBy":"day"}
 ```
 
-Near requires all query terms to have an occurrence within the given maximum distance between their starts, in UTF-16 units. Require adds mandatory terms anywhere in the first message. Exclude vetoes the first message when any exclusion matches. The same literal or identifier mode applies to these terms. Use double quotes to group a phrase. Search and recent accept `view` of full, compact, ids or count. The last returns an empty page and an exact total. Search groupBy returns counts for project, provider, branch, day, role or chat after distinct selection. Null means unknown. The total counts matches, groups counts buckets. Use offset to page recent results six at a time. Conversation and message filters use exact IDs, never SQL fragments.
+Near requires all query terms to have an occurrence within the given maximum distance between their starts, in UTF-16 units. Require adds mandatory terms anywhere in the first message. Exclude vetoes the first message when any exclusion matches. The same literal or identifier mode applies to these terms. Use double quotes to group a phrase. Search and recent accept `view` of brief, full, compact, ids or count. The last returns an empty page and an exact total. Search groupBy returns counts for project, provider, branch, day, role or chat after distinct selection. Null means unknown. The total counts matches, groups counts buckets. Use offset to page recent results six at a time. Conversation and message filters use exact IDs, never SQL fragments.
 
 ### Opt-in structured tool evidence
 

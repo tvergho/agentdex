@@ -3,8 +3,12 @@ import { clean } from '../adapters/scoped';
 import { Query, selectChats, position } from './scoped';
 import { indexable, phrase } from './history';
 
-const field = z.enum(['chat', 'conversation', 'project', 'provider', 'branch', 'date', 'day',
+const names = z.enum(['chat', 'conversation', 'project', 'provider', 'branch', 'date', 'day',
   'number', 'role', 'text', 'turn', 'originalMessage', 'messages', 'file', 'kind', 'command', 'exitCode', 'callId', 'reference']);
+// Publish the vocabulary once on orderBy. Validate every other reference
+// against that same enum without repeating the list throughout tools/list.
+const field = z.string().refine((v): v is z.infer<typeof names> => names.safeParse(v).success,
+  'Unknown field. See orderBy for names.');
 const predicate = z.object({
   field, op: z.enum(['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'contains', 'identifier', 'excludes']).default('eq'),
   value: z.union([z.string().min(1).max(256).refine(s => !s.includes('\0')), z.number().finite()]),
@@ -19,7 +23,7 @@ const plan = z.object({
     where: z.array(predicate).min(1).max(6), within: z.number().int().min(1).max(100),
     absent: z.boolean().default(false),
   }).strict().optional().describe('Nearest matching later message in this chat within N positions. Set absent for NOT EXISTS.'),
-  orderBy: field.optional(), direction: z.enum(['asc', 'desc']).default('desc'),
+  orderBy: names.optional().describe('Valid field names for all clauses, subject to source'), direction: z.enum(['asc', 'desc']).default('desc'),
   partitionBy: group.optional().describe('For nth, rank separately within each group'),
   nth: threshold.optional().describe('Keep row N in sorted order, one-based, before aggregation'),
   groupBy: group.optional().describe('Count matching rows by these fields'),

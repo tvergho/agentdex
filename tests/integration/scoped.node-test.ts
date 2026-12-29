@@ -47,7 +47,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
         uuid: String(i),
         sender: 'human',
         created_at: '2026-02-01T00:00:00Z',
-        text: s.key === 'noise' ? 'needle' : 'needle lab_x-7 blue jay api_key=abc123 ' + 'text '.repeat(500) + 'last value',
+        text: s.key === 'noise' ? 'needle' : 'needle lab_x-7 blue jay api_key=abc123 ' + 'text '.repeat(500) + '🎨last value',
       })),
     };
     write(s.key + '/conversations.json', [
@@ -101,6 +101,24 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   const list = await read('conversations', {account:'one', minMessages:2, limit:1});
   assert.equal(list.total, 1);
   const chat = list.results[0].chat;
+  const route = await call({query:'same'});
+  assert.equal(route.kind,'conversations');
+  assert.equal(route.total,2);
+  assert.equal(new Set(route.results.map(r=>r.chat)).size,2);
+  assert.equal((await call({query:'same',limit:1})).nextOffset,1);
+  assert.equal((await call({query:'same',project:'right'})).total,1);
+  assert.equal((await call({query:chat})).results[0].conversation,'n');
+  for (const filter of [{account:'wrong'}, {project:'noise'}, {role:'assistant'},
+    {from:'2026-03-01'}, {match:'substring'}, {view:'count'}, {query:'"same"'}, {query:'excluded'}]) {
+    assert.equal((await call({query:'same',...filter})).total,0);
+  }
+  const brief = await read('messages',{chat});
+  const compact = await read('messages',{chat,view:'compact'});
+  assert.equal(brief.source.chat,chat);
+  assert.equal(brief.results[0].chat,undefined);
+  assert.equal(brief.results[0].turn,compact.results[0].turn);
+  assert.equal(brief.source.conversation,compact.results[0].conversation);
+  assert(JSON.stringify(brief).length < JSON.stringify(compact).length);
   const slice = await read('messages', {chat, fromNumber: 55, toNumber: 70, limit: 2, offset: 1});
   assert.deepEqual(slice.results.map((r) => r.number), [56, 57]);
   assert.equal(slice.total, 16);
@@ -160,6 +178,20 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   const last = await read('context', { ...expansion, start: first.results[0].nextStart });
   assert(last.results[0].excerpt.endsWith('last value'));
   assert.equal(last.results[0].nextStart, undefined);
+  const end = await read('context',{...expansion,tail:10});
+  assert.equal(end.results[0].excerpt,'last value');
+  assert.equal(end.results[0].start,end.results[0].length-10);
+  assert.equal(end.results[0].nextStart,undefined);
+  assert.deepEqual(end,await call({...expansion,tail:10}));
+  assert.equal((await call({...expansion,tail:11})).results[0].excerpt,'🎨last value');
+  assert.equal(run('search','--turn',expansion.turn,'--tail','10').results[0].excerpt,'last value');
+  assert.equal((await read('context',{...expansion,tail:10,project:'other'})).total,0);
+  assert.equal(result.results[0].path,undefined);
+  assert.equal(result.results[0].provider,'claude');
+  assert((await call({query:'needle',project:'right',view:'full'})).results[0].path);
+  for (const bad of [{tail:0},{tail:2049},{tail:2,start:0},{tail:1,view:'ids'}])
+    assert((await client.callTool({name:'context',arguments:{...expansion,...bad}})).isError);
+  assert((await client.callTool({name:'search',arguments:{query:'needle',tail:10}})).isError);
   assert(!JSON.stringify(first).includes('abc123'));
   assert((await client.callTool({ name: 'search', arguments: { query: 'needle', start: 2 } })).isError);
   assert((await client.callTool({ name: 'search', arguments: { query: 'jay', from: '2026-01-01', to: '2025-12-01' } })).isError);
@@ -177,6 +209,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal((await read('messages', {project:'right', conversation:'same'})).total,0);
   assert.equal((await read('conversations', {project:'right'})).total,0);
   assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
+  assert.equal((await call({query:'same',account:'one'})).total,0);
   assert.equal((await read('query',{...same,account:'one'})).total,0);
   assert.equal((await read('recent', scope)).total, 0);
   assert.equal((await read('context', expansion)).total, 0);
@@ -350,6 +383,9 @@ test('private init and opt-in discovery enforce project, ownership and changed e
   run(home, 'sync');
   const hit = run(home, 'search', 'anchor');
   assert.equal(hit.total, 1);
+  assert.equal(run(home,'search','first').kind,'conversations');
+  assert.equal(run(home,'search','"first"').results[0].number,1);
+  assert.equal(run(home,'search','first','--match','identifier').results[0].number,1);
   assert.match(hit.results[0].path, /first\.jsonl:L2$/);
   transcript('second', '/repo');
   const gen = run(home, 'sync').generation;

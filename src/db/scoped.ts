@@ -57,24 +57,25 @@ export function permitted(c: Conversation, feeds: Feed[]) {
 }
 export const Query = z.object({
   query: z.string().trim().min(1).max(200).optional(),
-  conversation: z.string().min(1).max(512).optional().describe('Exact original chat ID within the supplied scope'),
-  chat: z.string().regex(/^[a-f0-9]{32}$/).optional().describe('Unique scoped chat handle from conversations'),
+  conversation: z.string().min(1).max(512).optional().describe('Native session ID'),
+  chat: z.string().regex(/^[a-f0-9]{32}$/).optional().describe('Scoped chat handle'),
   branch: z.string().min(1).max(512).optional().describe('Exact session Git branch'),
-  exclude: z.string().trim().min(1).max(200).optional().describe('Reject first turns containing any excluded term or quoted phrase'),
-  require: z.string().trim().min(1).max(200).optional().describe('Extra terms required anywhere in the first turn, outside the near test'),
-  near: z.coerce.number().int().min(0).max(4096).optional().describe('Maximum distance between ALL query term starts in one message, in UTF-16 units. Requires all terms.'),
-  then: z.string().trim().min(1).max(200).optional().describe('Require a later turn in this chat matching all these terms. Returns the nearest match as following.'),
+  exclude: z.string().trim().min(1).max(200).optional().describe('Reject any of these terms'),
+  require: z.string().trim().min(1).max(200).optional().describe('Require extra terms outside near'),
+  near: z.coerce.number().int().min(0).max(4096).optional().describe('Max span of term starts (UTF-16)'),
+  then: z.string().trim().min(1).max(200).optional().describe('Nearest later turn matching all terms'),
   thenRole: z.enum(['user', 'assistant']).optional(),
-  within: z.coerce.number().int().min(1).max(100).optional().describe('Maximum later message distance for then, default 5'),
-  view: z.enum(['full', 'compact', 'ids', 'count']).default('full'),
+  within: z.coerce.number().int().min(1).max(100).optional().describe('Distance for then, default 5'),
+  view: z.enum(['full', 'compact', 'brief', 'ids', 'count']).default('full'),
   groupBy: z.enum(['project', 'provider', 'role', 'branch', 'day', 'chat']).optional().describe('Return counts per group instead of hits'),
   match: z.enum(['default', 'identifier', 'substring']).default('default').describe(
-    'identifier matches whole code names including punctuation, substring also finds partial names. Short terms may scan the scope.',
+    'identifier matches whole code names',
   ),
   combine: z.enum(['all', 'any']).default('all').describe('Match all terms in one turn or any alternative'),
   order: z.enum(['relevance', 'newest', 'oldest']).default('relevance'),
   distinct: z.boolean().default(false).describe('Count matching chats and return the best hit per chat'),
-  start: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe('Character offset within the center turn. Use nextStart for more.'),
+  tail: z.coerce.number().int().min(1).max(2048).optional(),
+  start: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe('Center offset, UTF-16'),
   recent: z.boolean().optional().describe(
     'Latest dated turn per session, newest first. Requires exact project, account, workspace and role. No terms or turn. Maximum 6 results. Newer messages may repeat older claims.',
   ),
@@ -175,12 +176,17 @@ function cluster(value: string, terms: string[], exact: boolean, near: number) {
   }
 }
 
-function result(c: Conversation, m: Message, pos: number, center: boolean, offset?: number, view: Options['view'] = 'full') {
+function result(c: Conversation, m: Message, pos: number, center: boolean, offset?: number, view: Options['view'] = 'full', tail?: number) {
   const s = c.sourceRef.scope!,
     t = s.turns[m.id]!,
     content = clean(m.content),
-    start = center ? offset ?? 0 : Math.max(0, pos - 85),
-    end = start + (center ? 2048 : 320);
+    brief = view === 'brief',
+    endSlice = center && tail !== undefined;
+  let start = endSlice ? Math.max(0, content.length - tail)
+    : center ? offset ?? 0 : Math.max(0, pos - (brief ? 48 : 85));
+  // A tail boundary can land inside a surrogate pair. Keep the complete character.
+  if (endSlice && start > 0 && /[\uDC00-\uDFFF]/.test(content[start]!)) start--;
+  const end = endSlice ? content.length : start + (center ? 2048 : brief ? 192 : 320);
   const id = { chat: c.id, conversation: c.sourceRef.originalId, number: m.messageIndex + 1,
     originalMessage: t.originalId, turn: m.id, role: m.role };
   if (view === 'ids') return id;
@@ -189,6 +195,8 @@ function result(c: Conversation, m: Message, pos: number, center: boolean, offse
     ...(start || end < content.length ? { start, length: content.length } : {}),
     ...(end < content.length ? { nextStart: end } : {}),
   };
+  if (brief) return { ...id, provider: c.source, project: c.projectName, account: s.account,
+    workspace: s.workspace, date: m.timestamp, ...excerpt };
   if (view === 'compact') return { ...id, date: m.timestamp, ...excerpt };
   return {
     ...id, ...excerpt,
@@ -215,6 +223,8 @@ export async function lookup(home: string, args: unknown) {
   if (q.near !== undefined && (terms.length < 2 || q.combine !== 'all')) throw Error('near requires multiple terms');
   if (q.turn && (later.length || excluded.length || required.length || q.groupBy)) throw Error('invalid expansion');
   if (q.from && q.to && q.from > q.to) throw Error('invalid date range');
+  if (q.tail !== undefined && (!q.turn || q.start !== undefined || q.view === 'count' || q.view === 'ids'))
+    throw Error('tail requires a turn with text and no start');
   if (q.start !== undefined && !q.turn) throw Error('start requires a turn');
   if (q.turn && q.query) throw Error('supply either a turn or a query');
   if (q.recent) {
@@ -229,6 +239,24 @@ export async function lookup(home: string, args: unknown) {
   if (!snapshot) return { total: 0, results: [] };
   const { db, selected, sql, mt } = snapshot;
   try {
+    // Resolve only a bare, exact ID against already authorized chats. Quoting
+    // the ID or choosing an explicit match mode always searches message text.
+    if (q.query && !q.query.includes('"') && q.match === 'default' && !q.chat && !q.conversation &&
+        !q.role && !q.from && !q.to && !q.groupBy && !q.distinct && !later.length && !excluded.length &&
+        !required.length && q.near === undefined && q.view !== 'count' && q.view !== 'ids') {
+      const chats = selected.filter(c => c.sourceRef.originalId === q.query || c.id === q.query)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (chats.length) {
+        return {
+          kind: 'conversations', total: chats.length,
+          results: chats.slice(q.offset, q.offset + q.limit).map(c => ({
+            ...identity(c), messages: c.messageCount, updated: c.updatedAt,
+          })),
+          nextOffset: q.offset + q.limit < chats.length ? q.offset + q.limit : undefined,
+          hint: 'Read messages with chat, or pass chat plus keywords to search. Quote the ID for text mentions.',
+        };
+      }
+    }
     // No row projection, ordering or mirror resolution is needed in this case.
     if (sql && q.view === 'count' && !q.groupBy && !q.distinct && !q.recent && !q.turn &&
         !later.length && q.near === undefined && !selected.some(c => c.source === 't3')) {
@@ -408,7 +436,7 @@ export async function lookup(home: string, args: unknown) {
     if (q.view === 'count') return { total: ranked.length, results: [] };
     const results = ranked
       .slice(q.offset, q.offset + (q.turn ? 7 : q.limit))
-      .map((h) => ({ ...result(h.c, h.m, h.pos, h.m.id === q.turn, q.start, q.view),
+      .map((h) => ({ ...result(h.c, h.m, h.pos, h.m.id === q.turn, q.start, q.view, q.tail),
         following: h.following && result(h.c, h.following, position(h.following.content.toLowerCase(), later[0]!, q.match === 'identifier'), false, undefined, q.view),
         t3Alias: aliases.get(h.m.id) }));
     return { total: ranked.length, results };
@@ -463,7 +491,7 @@ const base = Query.pick({
   project: true, workspace: true, account: true, provider: true, surface: true,
   conversation: true, chat: true, branch: true, limit: true, offset: true,
 }).extend({
-  generation: z.string().optional().describe('Pin a previous page. Refresh your list if the snapshot changed.'),
+  generation: z.string().optional().describe('Pin snapshot'),
 });
 const dates = { from: Query.shape.from, to: Query.shape.to };
 const sort = z.enum(['oldest', 'newest']).default('newest');
@@ -582,8 +610,15 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
       .where(filter + ' AND message_index >= ' + (first - 1) + ' AND message_index < ' + last)
       .select(columns).toArray();
     const results = rows.map(rowToMessage).sort((a, b) => (a.messageIndex - b.messageIndex) * (desc ? -1 : 1))
-      .map(m => result(c, m, 0, false, undefined, opts.view));
-    return { generation, total, results, nextOffset: q.offset + q.limit < total ? q.offset + q.limit : undefined };
+      .map(m => {
+        const row = result(c, m, 0, false, undefined, opts.view);
+        if (opts.view !== 'brief' || !('excerpt' in row)) return row;
+        // Repeat neither chat identity nor scope on every line of a single-chat page.
+        const { number, originalMessage, turn, role, date, excerpt } = row;
+        return { number, originalMessage, turn, role, date, excerpt,
+          ...('nextStart' in row ? { nextStart: row.nextStart, length: row.length } : {}) };
+      });
+    return { ...(opts.view === 'brief' ? { source: identity(c) } : {}), generation, total, results, nextOffset: q.offset + q.limit < total ? q.offset + q.limit : undefined };
   } finally {
     db.close();
   }
