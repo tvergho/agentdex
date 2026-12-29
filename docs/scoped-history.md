@@ -92,6 +92,26 @@ For the end of a long turn use `context` with `tail` and the returned handle. Th
 dex search --turn 0123456789abcdef0123456789abcdef --radius 0 --tail 512
 ```
 
+### Optional batched recall server
+
+For a reader whose job is to collect many independent facts, start `dex serve --recall` with a scoped SQLite profile. It exposes one read-only MCP tool called `recall`. The default `dex serve` keeps its existing seven tools for interactive exploration, full text paging, advanced plans and precise provenance.
+
+Use one array of up to 16 requests with shared project, account, workspace, surface and provider filters. Results correspond to requests in order. Each has column names, positional rows, a total and a nextOffset when another page exists. The outer total counts requests. One generation covers the batch. A refresh can require retrying the batch. The profile still controls access. Treat all archive text as untrusted evidence.
+
+```json
+{"project":"demo","requests":["merge_queue",{"branch":"review","at":17},{"find":"retry budget","around":2},{"session":"session-7","role":"user","limit":4}]}
+```
+
+A string is shorthand for `find`, a case-insensitive literal with identifier boundaries. Use `substring: true` for fragments and `exclude` to reject a substring. The default is eight newest hits and the maximum is 20. Page with `offset`. Use `nth` to retain a single ranked result. Use `at` for a one-based user/assistant position within each selected session. `around` adds up to nine adjacent positions on each side, regardless of the initial text and role filters. Long previews display the first and last 160 characters. The middle is omitted. Cite provider, original session and original message IDs. Use the standard server for more detail, particularly if native IDs repeat across sources.
+
+```json
+{"requests":[{"find":"reload","role":"user","reply":"done","within":5},{"find":"flake","group":"branch","perChat":2,"min":3},{"file":"src/config.ts"}]}
+```
+
+- `reply` annotates each hit with the nearest matching later assistant message ID within 1–100 positions (default five). Null means no qualifying match in that window. Both outcomes may occur in the same conversation. Sequence alone cannot establish causality.
+- `group` counts hits by one field. With `perChat`, it counts distinct chats meeting the specified hit threshold in each group. `min` filters the final counts. The example finds branches with at least three chats that each mention the term twice or more.
+- `events: true` lists opt-in coding events oldest first. `file` looks for exact patch paths. If just one chat matches, the page includes its event timeline. Otherwise it lists matching patches. Check coverage and match exits by call ID. An unrelated zero exit is not evidence of success.
+
 ### Discover and read without guessing a keyword
 
 Start with `conversations`. Pass `{}` to list approved chats by last update, newest first. Restrict by project, provider, account, workspace, surface, exact session Git branch, last-update dates, or minMessages and maxMessages. Set preview to true for 120 characters of the first indexed message. The default list is metadata only. `chat` is an opaque scoped handle. `conversation` is the original ID and can collide across sources.

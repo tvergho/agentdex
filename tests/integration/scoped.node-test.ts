@@ -506,6 +506,35 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert.equal((await call('events',{})).coveredChats,0);
   set({codingEvents:true});
   sync();
+  const batch = new Client({name:'batch-fixture', version:'1'});
+  await batch.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve','--recall'],env}));
+  t.after(()=>batch.close());
+  const catalog = await batch.listTools();
+  assert.deepEqual(catalog.tools.map(t=>t.name), ['recall']);
+  assert(catalog.tools[0].annotations?.readOnlyHint);
+  const recall = async (requests: unknown[], scope={}) => {
+    const response = await batch.callTool({name:'recall',arguments:{requests,...scope}});
+    assert(!response.isError);
+    assert(!JSON.stringify(response).includes('HIDDEN'));
+    return JSON.parse(response.content[0].text).results;
+  };
+  const [words, matches, groups, context, timeline, ranked] = await recall([
+    'red', {find:'red', role:'user', exclude:'mock', reply:'green', within:2},
+    {find:'red', group:'branch', perChat:3, min:1},
+    {branch:'release',at:3,around:1}, {file:'x.ts'}, {find:'red',nth:2},
+  ]);
+  const field = (t, name) => t.rows.map(row=>row[t.columns.indexOf(name)]);
+  assert.equal(words.total,3);
+  assert.deepEqual(field(matches,'followingMessage'),[null,'answer']);
+  assert.deepEqual(groups.rows,[['release',1]]);
+  assert.deepEqual(field(field(context,'neighbors')[0],'number'),[2,4]);
+  assert.deepEqual(field(timeline,'kind'),['patch','command','exit']);
+  assert.deepEqual(field(ranked,'originalMessage'),['other']);
+  assert.equal((await recall(['red'],{account:'other'}))[0].total,0);
+  assert.equal((await recall(['re']))[0].total,0);
+  assert.equal((await recall([{find:'re',substring:true}]))[0].total,4);
+  for (const requests of [[],Array(17).fill('term'),[{file:'x.ts',find:'red'}],[{within:1}],[{sql:'select 1'}]])
+    assert((await batch.callTool({name:'recall',arguments:{requests}})).isError);
   const seq={query:'red',role:'user',then:'green',thenRole:'assistant',within:2,exclude:'mock'};
   const pairs=await call('search',seq);
   assert.equal(pairs.total,1);
@@ -569,6 +598,7 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert((await client.callTool({name:'query',arguments:{plan,generation:'stale'}})).isError);
   set({codingEvents:true,exclude:['a']});
   assert.equal((await query(commands)).total,0);
+  for (const result of await recall(['red',{file:'x.ts'},{session:'a',at:3}])) assert.equal(result.total,0);
   assert.equal((await query(plan)).total,0);
   assert.equal((await call('events',{})).total,0);
   set({});

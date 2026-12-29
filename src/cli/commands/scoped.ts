@@ -210,8 +210,8 @@ export function scoped(program: Command) {
   search.action(async (terms: string[], opts) =>
     print(await lookup(home, { ...opts, query: terms.join(' ') || undefined })),
   );
-  program.command('serve').action(async () => {
+  program.command('serve').option('--recall', 'Expose the experimental batched recall interface only').action(async (options) => {
     const { startScopedServer } = await import('../../mcp/server');
-    await startScopedServer(home);
+    await startScopedServer(home, options.recall);
   });
 }

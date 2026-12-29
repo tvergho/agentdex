@@ -68,7 +68,7 @@ const defaults: Record<Plan['source'], Field[]> = {
 
 // The only SQL identifiers come from static mappings and validated enums.
 // Values, including the complete allowlist, are bound separately on every call.
-function compile(p: Plan, allowed: string[]) {
+function compile(p: Plan, allowed: string[], recall: boolean) {
   const columns = fields[p.source];
   const params: Record<string, string | number> = { allowed: JSON.stringify(allowed) };
   let index = 0;
@@ -120,13 +120,16 @@ function compile(p: Plan, allowed: string[]) {
   const keys = p.groupBy ?? p.select ?? defaults[p.source];
   if (p.groupBy?.includes('text')) throw new PlanError('Group by metadata, not message bodies.');
   if ([keys, p.regroupBy, p.partitionBy].some(group => group && new Set(group).size !== group.length)) throw new PlanError('Repeated field.');
-  const projection = keys.map(f => (f === 'text' ? 'substr(' + col(f) + ',1,320)' : col(f)) + ' AS "' + f + '"');
+  const preview = recall
+    ? "CASE WHEN length(m.content)>320 THEN substr(m.content,1,160)||' … '||substr(m.content,-160) ELSE m.content END"
+    : "substr(m.content,1,320)";
+  const projection = keys.map(f => (f === 'text' && col(f) ? preview : col(f)) + ' AS "' + f + '"');
   if (p.follow) {
     if (p.source !== 'messages') throw new PlanError('follow requires messages.');
     const sub = 'SELECT b.originalMessage FROM messages b WHERE b.conversation_id=m.conversation_id ' +
       'AND b.message_index BETWEEN m.message_index+1 AND m.message_index+' + bind(p.follow.within) +
       ' AND ' + p.follow.where.map(x => condition(x, true)).join(' AND ') + ' ORDER BY b.message_index LIMIT 1';
-    conditions.push((p.follow.absent ? 'NOT ' : '') + 'EXISTS (' + sub + ')');
+    if (!recall) conditions.push((p.follow.absent ? 'NOT ' : '') + 'EXISTS (' + sub + ')');
     if (!p.follow.absent && !p.groupBy) projection.push('(' + sub + ') AS followingMessage');
   }
   if (p.nth) {
@@ -151,7 +154,7 @@ function compile(p: Plan, allowed: string[]) {
   return { base, order, params };
 }
 
-export async function compose(home: string, args: unknown) {
+export async function compose(home: string, args: unknown, recall = false) {
   const q = Compose.parse(args);
   const snapshot = await selectChats(home, q);
   if (!snapshot) throw new PlanError('Sync the profile before querying.');
@@ -159,7 +162,7 @@ export async function compose(home: string, args: unknown) {
   try {
     if (!sql) throw new PlanError('Run scoped sync to upgrade this snapshot to SQLite.');
     if (q.generation && q.generation !== generation) throw new PlanError('Snapshot changed. Restart pagination.');
-    const { base, order, params } = compile(q.plan, selected.map(c => c.id));
+    const { base, order, params } = compile(q.plan, selected.map(c => c.id), recall);
     sql.function('literal', { deterministic: true }, (v: unknown, term: string, exact: number) =>
       Number(typeof v === 'string' && position(v.toLowerCase(), term, !!exact) >= 0));
     const total = sql.prepare('SELECT count(*) FROM (' + base + ')').pluck().get(params) as number;
