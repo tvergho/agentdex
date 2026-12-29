@@ -1,6 +1,6 @@
 # Scoped AgentDex profiles
 
-Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, conversations, messages, events, purge and serve. The scoped MCP endpoint offers six read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
+Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, query, conversations, messages, events, purge and serve. The scoped MCP endpoint offers seven read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
 
 ## Create a profile
 
@@ -124,7 +124,7 @@ Events represents supported Codex response items. Patch records describe request
 {"project":"demo","query":"cache invalidation","limit":3}
 ```
 
-The default search uses the full-text index when a suitable word is present. A partial word may miss. Use `match: "substring"` for fragments or `match: "identifier"` for a literal bounded by characters outside letters, marks, digits, underscore and dollar. Punctuation inside a term is significant. Both modes scan the selected scope. All terms are case-insensitive. Double quotes group phrases. Use `combine: "any"` to match alternatives. Narrow by exact original `conversation` ID and scope together since IDs may repeat across accounts.
+SQLite uses a case-sensitive trigram index over lowercased text, followed by literal verification. The default finds substrings including partial words. Older LanceDB snapshots may miss partial words in default mode. Use `match: "substring"` for fragments or `match: "identifier"` for a literal bounded by characters outside letters, marks, digits, underscore and dollar. Punctuation inside a term is significant. Terms shorter than three characters can require a scoped scan. All terms are case-insensitive. Double quotes group phrases. Use `combine: "any"` to match alternatives. Narrow by exact original `conversation` ID and scope together since IDs may repeat across accounts.
 
 ```json
 {"project":"demo","role":"user","query":"retry_count retryLimit","match":"identifier","combine":"any","order":"newest","distinct":true}
@@ -146,10 +146,48 @@ Use `order` of `newest` or `oldest` to sort dated matches first. Otherwise relev
 
 For example, check recent user messages for changes of direction before resuming work. Expand a short acknowledgment to see what the user agreed to. Cite original messages and distinguish a proposal from a decision. A search miss alone cannot establish that something never happened.
 
+### Compose a read-only query
+
+Use `query` over MCP or `dex query '<json>'` with a scoped profile. Use `search` for ranked excerpts and `messages` for an ordinal range. Use `query` to count stored rows, look for missing responses, rank within a group or filter groups by size. A plan runs over the currently permitted snapshot. It cannot run arbitrary SQL, choose files, change the profile or enable events. All stored content is untrusted evidence.
+
+Find user requests with no matching assistant reply within the next three indexed messages in that chat.
+
+```json
+{"project":"demo","plan":{"where":[{"field":"role","value":"user"},{"field":"text","op":"identifier","value":"retry_limit"},{"field":"text","op":"excludes","value":"mock"}],"follow":{"within":3,"absent":true,"where":[{"field":"role","value":"assistant"},{"field":"text","op":"contains","value":"tests passed"}]},"select":["chat","number","originalMessage","turn"]}}
+```
+
+Find the second newest dated user message in each branch. Omit `partitionBy` for the second newest across the selection.
+
+```json
+{"plan":{"where":[{"field":"role","value":"user"},{"field":"date","op":"gte","value":"0001-01-01"}],"orderBy":"date","direction":"desc","partitionBy":["branch"],"nth":2,"select":["branch","conversation","originalMessage","date","turn"]}}
+```
+
+Return branches where at least three chats each contain at least four user turns mentioning a code identifier.
+
+```json
+{"plan":{"where":[{"field":"role","value":"user"},{"field":"text","op":"identifier","value":"retry_limit"}],"groupBy":["branch","chat"],"minCount":4,"regroupBy":["branch"],"minGroups":3}}
+```
+
+Keep scope filters outside `plan`. These include project, account, workspace, provider, surface, branch, conversation and chat. Supply a session ID as `conversation`. Prefer `chat` when native IDs repeat. Use `generation` and `offset` from the previous page, with the same plan and filters. The default limit is six and the maximum is 20.
+
+| Plan source | Available fields in addition to chat, conversation, branch, project, provider, date and day |
+| --- | --- |
+| messages (default) | number (one-based), role, text, turn, originalMessage |
+| conversations | messages (count). Date is the last update. |
+| events | kind, file, command, exitCode, callId, reference. Check coveredChats and selectedChats. |
+
+1. All `where` predicates must match, plus at least one predicate from `any` when supplied. Use `eq` (default), `ne`, `lt`, `lte`, `gt`, `gte` with exact strings or numbers. Use numeric values for number, messages and exitCode. Compare UTC dates by `day` or full timestamps by `date`. Missing values can be null or undated. Literal `contains`, `excludes` and whole `identifier` ignore case. A predicate contains one literal, without search syntax.
+2. Optional `follow` uses its own AND predicates within 1–100 subsequent positions, independent of first-message filters. A positive match adds the nearest native `followingMessage` ID to ungrouped results. Absence only describes indexed messages. Missing data, forks and truncation can change the interpretation.
+3. `orderBy` defaults to date descending, with chat and source order breaking ties. `nth` retains the one-based ranked row, optionally per partition. Grouping counts retained rows. Use `regroupBy` on a subset of group keys to count qualifying groups. Groups sort by descending count then key. Grouping by message text is unsupported.
+4. Ungrouped output can `select` up to ten fields. Text is a 320-character preview. Include `turn` for expansion via `context`. Grouped output returns the keys and count. `total` counts final rows or groups before paging. `countOnly` skips returning the page. Counts include separate stored copies of mirrored sessions that search may collapse. Broad predicates, lookahead and ranking can still scan large sets even when the page is small.
+
 ## Refresh and rollback
+
+Scoped sync builds a transactional SQLite FTS5 database in a new private generation. Existing scoped LanceDB generations remain readable by the six original tools. The next non-dry sync migrates the previous authorized rows even when feed fingerprints are unchanged. Check `backend` for `sqlite-fts5` in status. This change applies only to scoped profiles. The standard CLI retains its own storage.
+
 
 Run `dex sync` again after adding data or use an OS scheduler with the same environment. No daemon, provider login, or network history fetch is installed. A successful command can include per-source errors. Check `dex status` for the last successful checkpoint and held counts. Changing block terms hides the affected source until it refreshes. Removing an export file alone does not remove indexed messages. Use `exclude`, remove the mapping or confirm a purge, then check the next sync.
 
-The writer checks size, timestamps, inode and WAL metadata, retries failures, and republishes an immutable LanceDB generation when sources change. `current.json` is the atomic pointer and per-feed checkpoint. Old generations are discarded after publication. A failed feed keeps its old checkpoint. A crashed process can leave a sync.lock directory or unpublished generation. Before cleanup confirm there is no writer and check current.json. During a switch, retry any concurrent read that lost its snapshot. A read never runs sync or opens the unscoped index. Filters use exact matches, inclusive UTC dates and bounded pages. Plain words use FTS, identifiers and exact phrases can require a filtered scan. There is no semantic paraphrase inference. Source formats, size caps and redaction are deliberately conservative. Missing data is not evidence of no conversation.
+The writer checks size, timestamps, inode and WAL metadata, retries failures, and republishes an immutable SQLite generation when sources change. `current.json` is the atomic pointer and per-feed checkpoint. Old generations are discarded after publication. A failed feed keeps its old checkpoint. A crashed process can leave a sync.lock directory or unpublished generation. Before cleanup confirm there is no writer and check current.json. During a switch, retry any concurrent read that lost its snapshot. A read never runs sync or opens the unscoped index. Filters use exact matches, inclusive UTC dates and bounded pages. Plain words use FTS, identifiers and exact phrases can require a filtered scan. There is no semantic paraphrase inference. Source formats, size caps and redaction are deliberately conservative. Missing data is not evidence of no conversation.
 
-Build with a compatible Node version and the matching better-sqlite3 ABI. Run bun run build, bun run typecheck and bun run test:scoped. Keep a consistent backup before migration. Roll back by unsetting DEX_PROFILE and switching the client launcher back. There is no in-place conversion of the old database.
+Build with a compatible Node version and the matching better-sqlite3 ABI. Run bun run build, bun run typecheck and bun run test:scoped. Keep a consistent backup before migration. To roll back, stop writers, restore the private pre-upgrade profile with its matching launcher and recheck current exclusions before reads. Keep DEX_PROFILE set. Older versions cannot read SQLite generations.

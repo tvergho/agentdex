@@ -1,4 +1,4 @@
-import * as lance from '@lancedb/lancedb';
+import { candidates, countMatches, historyFile, metadata, readHistory } from './history';
 import { isAbsolute, join } from 'node:path';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { z } from 'zod';
@@ -18,7 +18,7 @@ export type Checkpoint = {
   earliest?: string;
   checked?: string;
 };
-export type State = { generation?: string; sources: Record<string, Checkpoint> };
+export type State = { backend?: 'sqlite-fts5'; generation?: string; sources: Record<string, Checkpoint> };
 export function config(home: string) {
   const file = join(home, 'profile.json');
   const dir = lstatSync(home);
@@ -69,7 +69,7 @@ export const Query = z.object({
   view: z.enum(['full', 'compact', 'ids', 'count']).default('full'),
   groupBy: z.enum(['project', 'provider', 'role', 'branch', 'day', 'chat']).optional().describe('Return counts per group instead of hits'),
   match: z.enum(['default', 'identifier', 'substring']).default('default').describe(
-    'identifier matches whole code names including punctuation, substring also finds partial names. Both scan the scope.',
+    'identifier matches whole code names including punctuation, substring also finds partial names. Short terms may scan the scope.',
   ),
   combine: z.enum(['all', 'any']).default('all').describe('Match all terms in one turn or any alternative'),
   order: z.enum(['relevance', 'newest', 'oldest']).default('relevance'),
@@ -101,6 +101,19 @@ const columns = ['id', 'conversation_id', 'role', 'content', 'timestamp', 'messa
 let cached: { path: string; conversations: Conversation[] } | undefined;
 async function open(home: string, gen: string, reuse = false) {
   if (!/^gen-[0-9a-f-]+$/.test(gen)) throw Error('invalid generation');
+  const file = join(home, gen, historyFile);
+  if (existsSync(file)) {
+    const sql = readHistory(file);
+    try {
+      const conversations = reuse && cached?.path === file ? cached.conversations : metadata(sql);
+      if (reuse) cached = {path:file, conversations};
+      return {db:sql,sql,conversations,mt:undefined};
+    } catch (error) {
+      sql.close();
+      throw error;
+    }
+  }
+  const lance = await import('@lancedb/lancedb');
   const path = join(home, gen, 'lancedb');
   if (!existsSync(path)) throw Error('retry during refresh');
   const db = await lance.connect(path);
@@ -111,25 +124,29 @@ async function open(home: string, gen: string, reuse = false) {
       conversations = (await ct.query().toArray()).map(rowToConversation);
       if (reuse) cached = { path, conversations };
     }
-    return { db, conversations, mt: await db.openTable('messages') };
+    return { db, conversations, sql:undefined, mt: await db.openTable('messages') };
   } catch (error) {
     db.close();
     throw error;
   }
 }
 export async function previous(home: string, gen: string) {
-  const { db, conversations, mt } = await open(home, gen);
+  const { db, conversations, mt, sql } = await open(home, gen);
   const rows = new Map<string, NormalizedConversation>();
   for (const conversation of conversations)
     rows.set(conversation.id, { conversation, messages: [], toolCalls: [] });
-  for (const row of await mt.query().select(columns).toArray()) {
-    const m = rowToMessage(row);
-    rows.get(m.conversationId)?.messages.push(m);
-  }
-  db.close();
-  return rows;
+  try {
+    const all = sql ? sql.prepare('SELECT * FROM messages ORDER BY conversation_id,message_index').iterate() as Iterable<Record<string, unknown>>
+      : await mt!.query().select(columns).toArray();
+    for (const row of all) {
+      const m = rowToMessage(row);
+      rows.get(m.conversationId)?.messages.push(m);
+    }
+    for (const r of rows.values()) r.messages.sort((a,b) => a.messageIndex - b.messageIndex);
+    return rows;
+  } finally { db.close(); }
 }
-function position(value: string, term: string, identifier: boolean, start = 0) {
+export function position(value: string, term: string, identifier: boolean, start = 0) {
   let i = value.indexOf(term, start);
   if (!identifier) return i;
   const word = /[\p{L}\p{N}\p{M}_$]/u;
@@ -210,62 +227,77 @@ export async function lookup(home: string, args: unknown) {
   } else if (!q.turn && !terms.length) throw Error('supply terms or a turn');
   const snapshot = await selectChats(home, q);
   if (!snapshot) return { total: 0, results: [] };
-  const { db, selected, mt } = snapshot;
+  const { db, selected, sql, mt } = snapshot;
   try {
+    // No row projection, ordering or mirror resolution is needed in this case.
+    if (sql && q.view === 'count' && !q.groupBy && !q.distinct && !q.recent && !q.turn &&
+        !later.length && q.near === undefined && !selected.some(c => c.source === 't3')) {
+      const total = countMatches(sql, selected.map(c => c.id), q, terms, value => {
+        const found = (term: string) => position(value, term, q.match === 'identifier') >= 0;
+        return required.every(found) && !excluded.some(found) &&
+          (q.combine === 'all' ? terms.every(found) : terms.some(found));
+      });
+      return { total, results: [] };
+    }
     const byId = new Map(selected.map((c) => [c.id, c]));
     const hits: { m: Message; c: Conversation; score: number; pos: number; following?: Message }[] = [];
     const batchSize = 512;
     for (let i = 0; i < selected.length; i += batchSize) {
       const ids = selected.slice(i, i + batchSize).map((c) => c.id);
       if (ids.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid conversation id');
-      const where = ["conversation_id IN ('" + ids.join("','") + "')"];
-      if (!later.length && q.role) where.push("role = '" + q.role + "'");
-      if (q.from) where.push("timestamp >= '" + q.from + "'");
-      if (q.to) where.push("timestamp != '' AND timestamp <= '" + q.to + "T23:59:59.999Z'");
-      const filter = where.join(' AND ');
-      // Token queries use AgentDex FTS. Exact literals and identifiers use the
-      // same table's scoped scan to preserve punctuation and substring matches.
-      const token = !later.length && q.near === undefined && q.match === 'default' && q.combine === 'all' && terms.find((t) => /^[a-z0-9]{3,30}$/.test(t));
       let rows;
-      if (q.recent) {
-        // Inspect only metadata to select one row per eligible conversation. Apply the
-        // same role, date and conversation predicates to the subsequent content read.
-        const latest = new Map<string, { id: string; time: number; index: number }>();
-        const metadata = mt.query().where(filter).select(['id', 'conversation_id', 'timestamp', 'message_index']);
-        for await (const batch of metadata) {
-          for (const item of batch.toArray()) {
-            const id = String(item.id);
-            const conversationId = String(item.conversation_id);
-            const timestamp = item.timestamp;
-            if (!byId.get(conversationId)?.sourceRef.scope?.turns[id]) continue;
-            if (typeof timestamp !== 'string' || !timestamp) continue;
-            const time = Date.parse(timestamp);
-            if (!Number.isFinite(time)) continue;
-            const index = Number(item.message_index);
-            const old = latest.get(conversationId);
-            if (
-              !old || time > old.time ||
-              (time === old.time && (index > old.index || (index === old.index && id < old.id)))
-            ) {
-              latest.set(conversationId, { id, time, index });
+      if (sql) {
+        rows = candidates(sql, ids, q, terms, later);
+      } else {
+        if (!mt) throw Error('no history table');
+        const where = ["conversation_id IN ('" + ids.join("','") + "')"];
+        if (!later.length && q.role) where.push("role = '" + q.role + "'");
+        if (q.from) where.push("timestamp >= '" + q.from + "'");
+        if (q.to) where.push("timestamp != '' AND timestamp <= '" + q.to + "T23:59:59.999Z'");
+        const filter = where.join(' AND ');
+        // Legacy snapshots use LanceDB FTS. Exact literals and identifiers use the
+        // same table's scoped scan to preserve punctuation and substring matches.
+        const token = !later.length && q.near === undefined && q.match === 'default' && q.combine === 'all' && terms.find((t) => /^[a-z0-9]{3,30}$/.test(t));
+        if (q.recent) {
+          // Inspect only metadata to select one row per eligible conversation. Apply the
+          // same role, date and conversation predicates to the subsequent content read.
+          const latest = new Map<string, { id: string; time: number; index: number }>();
+          const metadata = mt.query().where(filter).select(['id', 'conversation_id', 'timestamp', 'message_index']);
+          for await (const batch of metadata) {
+            for (const item of batch.toArray()) {
+              const id = String(item.id);
+              const conversationId = String(item.conversation_id);
+              const timestamp = item.timestamp;
+              if (!byId.get(conversationId)?.sourceRef.scope?.turns[id]) continue;
+              if (typeof timestamp !== 'string' || !timestamp) continue;
+              const time = Date.parse(timestamp);
+              if (!Number.isFinite(time)) continue;
+              const index = Number(item.message_index);
+              const old = latest.get(conversationId);
+              if (
+                !old || time > old.time ||
+                (time === old.time && (index > old.index || (index === old.index && id < old.id)))
+              ) {
+                latest.set(conversationId, { id, time, index });
+              }
             }
           }
-        }
-        const chosen = Array.from(latest.values(), (x) => x.id);
-        if (!chosen.length) continue;
-        if (chosen.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid message id');
-        const selectedIds = "id IN ('" + chosen.join("','") + "')";
-        rows = await mt.query().where(filter + ' AND ' + selectedIds).select(columns).toArray();
-      } else if (!q.turn && token) {
-        const n = await mt.countRows(filter);
-        if (!n) continue;
-        rows = await mt
-          .search(token, 'fts')
-          .where(filter)
-          .select([...columns, '_score'])
-          .limit(n)
-          .toArray();
-      } else rows = await mt.query().where(filter).select(columns).toArray();
+          const chosen = Array.from(latest.values(), (x) => x.id);
+          if (!chosen.length) continue;
+          if (chosen.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid message id');
+          const selectedIds = "id IN ('" + chosen.join("','") + "')";
+          rows = await mt.query().where(filter + ' AND ' + selectedIds).select(columns).toArray();
+        } else if (!q.turn && token) {
+          const n = await mt.countRows(filter);
+          if (!n) continue;
+          rows = await mt
+            .search(token, 'fts')
+            .where(filter)
+            .select([...columns, '_score'])
+            .limit(n)
+            .toArray();
+        } else rows = await mt.query().where(filter).select(columns).toArray();
+      }
       const messages = rows.map(rowToMessage);
       const next = new Map<string, Message>();
       if (later.length) {
@@ -387,14 +419,20 @@ export async function lookup(home: string, args: unknown) {
 
 type Selection = Pick<Options, 'project' | 'account' | 'workspace' | 'surface' | 'conversation' |
   'chat' | 'branch' | 'provider' | 'recent' | 'turn'>;
-async function selectChats(home: string, q: Selection) {
+type Snapshot = {
+  db: { close(): unknown };
+  sql?: ReturnType<typeof readHistory>;
+  mt?: import('@lancedb/lancedb').Table;
+  selected: Conversation[]; gen: string;
+};
+export async function selectChats(home: string, q: Selection): Promise<Snapshot | undefined> {
   const profile = config(home),
     gen = status(home).generation;
   if (!gen) return undefined;
   const feeds = new Map(profile.sources
     .filter((f) => !profile.purged.includes(f.account))
     .map((f) => [f.key, f]));
-  const { db, conversations, mt } = await open(home, gen, true);
+  const { db, conversations, mt, sql } = await open(home, gen, true);
   try {
     const selected = conversations.filter((c) => {
       const s = c.sourceRef.scope;
@@ -414,7 +452,7 @@ async function selectChats(home: string, q: Selection) {
         (!q.turn || s.turns[q.turn])
       );
     });
-    return { db, selected, mt, gen };
+    return { db, selected, sql, mt, gen };
   } catch (error) {
     db.close();
     throw error;
@@ -468,7 +506,7 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
   if ('from' in q && q.from && q.to && q.from > q.to) throw new BrowseError('Invalid date range.');
   const snapshot = await selectChats(home, q);
   if (!snapshot) return { total: 0, results: [], indexed: false };
-  const { db, selected, mt, gen: generation } = snapshot;
+  const { db, selected, sql, mt, gen: generation } = snapshot;
   try {
     if (q.generation && q.generation !== generation) throw new BrowseError('Snapshot changed. Restart pagination.');
     const page = <T>(rows: T[]) => ({
@@ -490,7 +528,7 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
       if (!opts.preview || !listing.results.length) return listing;
       const ids = listing.results.map(r => r.chat);
       if (!ids.every(id => /^[a-f0-9]{32}$/.test(id))) throw Error('invalid chat');
-      const firstRows = await mt.query().where("message_index = 0 AND conversation_id IN ('" + ids.join("','") + "')")
+      const firstRows = sql ? sql.prepare('SELECT conversation_id,content FROM messages WHERE message_index=0 AND conversation_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as Record<string,unknown>[] : await mt!.query().where("message_index = 0 AND conversation_id IN ('" + ids.join("','") + "')")
         .select(['conversation_id', 'content']).toArray();
       const snippets = new Map(firstRows.map(row => [String(row.conversation_id), clean(String(row.content)).slice(0, 120)]));
       return { ...listing, results: listing.results.map(r => ({ ...r, preview: snippets.get(r.chat) })) };
@@ -526,7 +564,7 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
       if (ids.length > 1) throw new BrowseError('Ambiguous message ID.');
       const id = ids[0]![0];
       if (!/^[a-f0-9]{32}$/.test(id)) throw Error('invalid message');
-      const [row] = await mt.query().where(filter + " AND id = '" + id + "'").select(['message_index']).toArray();
+      const [row] = sql ? sql.prepare('SELECT message_index FROM messages WHERE conversation_id=? AND id=?').all(c.id,id) as Record<string,unknown>[] : await mt!.query().where(filter + " AND id = '" + id + "'").select(['message_index']).toArray();
       if (!row) return page([]);
       const center = Number(row.message_index) + 1;
       low = Math.max(1, center - (opts.radius ?? 0));
@@ -538,7 +576,9 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
     const desc = q.order === 'newest';
     const first = desc ? Math.max(low, high - q.offset - q.limit + 1) : low + q.offset;
     const last = desc ? high - q.offset : Math.min(high, first + q.limit - 1);
-    const rows = opts.view === 'count' || first > last ? [] : await mt.query()
+    const rows = opts.view === 'count' || first > last ? [] : sql
+      ? sql.prepare('SELECT * FROM messages WHERE conversation_id=? AND message_index BETWEEN ? AND ?').all(c.id,first-1,last-1) as Record<string,unknown>[]
+      : await mt!.query()
       .where(filter + ' AND message_index >= ' + (first - 1) + ' AND message_index < ' + last)
       .select(columns).toArray();
     const results = rows.map(rowToMessage).sort((a, b) => (a.messageIndex - b.messageIndex) * (desc ? -1 : 1))

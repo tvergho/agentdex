@@ -88,7 +88,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
     JSON.parse((await client.callTool({ name: 'search', arguments: args })).content[0].text);
   assert.equal(client.getServerVersion()?.version, version);
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name), ['conversations', 'messages', 'events', 'search', 'recent', 'context']);
+  assert.deepEqual(tools.map((tool) => tool.name), ['query', 'conversations', 'messages', 'events', 'search', 'recent', 'context']);
   assert(tools.every((tool) => tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint));
   const read = async (name: string, args: object) => {
     const response = await client.callTool({ name, arguments: args });
@@ -115,6 +115,14 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal((await read('messages', {chat, fromNumber:421})).total,0);
   assert((await client.callTool({name:'messages', arguments:{chat, generation:'stale'}})).isError);
   assert.equal((await read('events', {})).coveredChats,0);
+  assert.equal(run('status').backend, 'sqlite-fts5');
+  const same = {conversation:'same', plan:{select:['chat','text','number']}};
+  const joined = await read('query', same);
+  assert.equal(joined.total, 2);
+  assert.equal(new Set(joined.results.map(r => r.chat)).size, 2);
+  assert(!JSON.stringify(joined).includes('abc123'));
+  assert.equal((await read('query', {...same,account:'one'})).total,1);
+  assert.equal(run('query',JSON.stringify({...same,account:'two'})).total,1);
   const recent = await read('recent', scope);
   assert.equal(recent.total, 1);
   assert(!JSON.stringify(recent).includes('abc123'));
@@ -169,6 +177,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal((await read('messages', {project:'right', conversation:'same'})).total,0);
   assert.equal((await read('conversations', {project:'right'})).total,0);
   assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
+  assert.equal((await read('query',{...same,account:'one'})).total,0);
   assert.equal((await read('recent', scope)).total, 0);
   assert.equal((await read('context', expansion)).total, 0);
   run('sync');
@@ -459,6 +468,9 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert.equal(pairs.results[0].following.originalMessage,'answer');
   assert.equal((await call('search',{...seq,within:1})).total,0);
   assert.equal((await call('search',{...seq,thenRole:'user'})).total,0);
+  assert.equal((await call('search',{...seq,then:'gr'})).total,1);
+  assert.equal((await call('search',{...seq,query:'missing re',combine:'any'})).total,1);
+  assert.equal((await call('search',{...seq,query:'blue red',then:'green'})).total,1);
   assert.equal((await call('search',{...seq,branch:'wrong'})).total,0);
   const ids=await call('search',{query:'red blue',near:4,exclude:'mock',view:'ids'});
   assert.equal(ids.total,1);
@@ -469,6 +481,14 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert.equal((await call('search',{query:'red blue',near:3})).total,0);
   assert.deepEqual((await call('search',{query:'red',view:'count'})),{total:3,results:[]});
   assert.deepEqual((await call('search',{query:'red',groupBy:'branch'})).results,[{key:'release',count:3}]);
+  for (const filter of [
+    {query:'red',role:'user',exclude:'mock',require:'blue'}, {query:'red green',combine:'any'},
+    {query:'r',match:'identifier'}, {query:'ee',match:'substring'}, {query:'blue',from:'2026-02-01'},
+    {query:'red',branch:'missing'}, {query:'long distance',match:'identifier'},
+  ]) {
+    const ids=await call('search',{...filter,view:'ids'});
+    assert.deepEqual(await call('search',{...filter,view:'count'}),{total:ids.total,results:[]});
+  }
   assert.equal((await call('messages',{conversation:'a'})).total,4);
   const events=await call('events',{order:'oldest'});
   assert.equal(events.coveredChats,1);
@@ -476,11 +496,74 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert.equal((await call('events',{exitCode:0})).results[0].callId,'check');
   assert.equal((await call('events',{file:'x.ts'})).total,1);
   assert.equal((await call('events',{project:'wrong'})).total,0);
+  const query = (plan:object, extra = {}) => call('query',{...extra,plan});
+  const red = {field:'text',op:'identifier',value:'RED'};
+  const user = {field:'role',value:'user'};
+  const follow = {where:[{field:'role',value:'assistant'}],within:2};
+  const plan = {where:[red,user],follow,select:['number'],orderBy:'number',direction:'asc'};
+  const page = await query(plan,{limit:1});
+  assert.equal(page.nextOffset,1);
+  assert.deepEqual(page.results,[{number:1,followingMessage:'answer'}]);
+  assert.deepEqual((await query(plan,{offset:1,generation:page.generation})).results,
+    [{number:2,followingMessage:'answer'}]);
+  assert.deepEqual((await query({...plan,follow:{...follow,absent:true}})).results,[{number:4}]);
+  assert.deepEqual((await query({where:[user],partitionBy:['branch'],nth:2,orderBy:'number',
+    select:['originalMessage']})).results,[{originalMessage:'other'}]);
+  const nested = {where:[red],groupBy:['branch','chat'],minCount:3,regroupBy:['branch'],minGroups:1};
+  assert.deepEqual((await query(nested)).results,[{branch:'release',count:1}]);
+  assert.equal((await query({...nested,minGroups:2})).total,0);
+  assert.equal((await query({source:'conversations',where:[{field:'messages',op:'gte',value:4}]})).total,1);
+  const commands = {source:'events',where:[{field:'exitCode',value:0}]};
+  assert.equal((await query(commands)).results[0].callId,'check');
+  const match = (value:string) => ({field:'text',op:'contains',value});
+  assert.equal((await query({any:[match('bl'),match('green')],countOnly:true})).total,3);
+  for(const literal of ["' OR 1=1 --",'red" OR "green','%','_'])
+    assert.equal((await query({where:[match(literal)]})).total,0);
+  for(const invalid of [{sql:'select 1'},{source:'events',follow},{source:'events',select:['text']},
+    {partitionBy:['role']},{...nested,regroupBy:['provider']},{select:['bad']},{where:[{field:'number',value:'1'}]}])
+    assert((await client.callTool({name:'query',arguments:{plan:invalid}})).isError);
+  assert((await client.callTool({name:'query',arguments:{plan,generation:'stale'}})).isError);
   set({codingEvents:true,exclude:['a']});
+  assert.equal((await query(commands)).total,0);
+  assert.equal((await query(plan)).total,0);
   assert.equal((await call('events',{})).total,0);
   set({});
   assert.equal((await call('events',{})).total,0);
   sync();
   assert.equal((await call('events',{})).coveredChats,0);
   assert.equal((await call('messages',{conversation:'a'})).total,4);
+});
+
+test('SQLite preserves literal terms and keeps the published generation after a failed write', t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-fts-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
+  const run = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [entry, ...args], {
+    env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+  const root = join(home, 'data');
+  mkdirSync(root);
+  const feed = { key: 'one', provider: 'claude', account: 'demo', workspace: 'lab', project: 'app',
+    surface: 'web', folder: true, root, allow: ['a', 'b'], approved: true };
+  writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources: [feed] }), { mode: 0o600 });
+  const msg = { uuid: 'm', sender: 'human', text: 'Éclair αβγ 🎨. foo"bar _sorted' };
+  const publish = (bad: boolean) => writeFileSync(join(root, 'conversations.json'), JSON.stringify([
+    { uuid: 'a', chat_messages: [msg] },
+    ...(bad ? [{ uuid: 'b', chat_messages: [msg, { ...msg, text: 'conflicting native ID' }] }] : []),
+  ]));
+  publish(false);
+  const first = run('sync');
+  const query = (value: string) => run('query', JSON.stringify({
+    plan: { where: [{ field: 'text', op: 'contains', value }] },
+  }));
+  for (const literal of ['éCLAir', 'ΑΒΓ', '🎨.', 'foo"bar', '_sorted'])
+    assert.equal(query(literal).total, 1);
+  assert.equal(query('foo" OR "bar').total, 0);
+  publish(true);
+  assert.throws(() => run('sync'));
+  assert.deepEqual(run('status'), first);
+  assert.equal(query('éclair').total, 1);
+  publish(false);
+  assert.notEqual(run('sync').generation, first.generation);
 });

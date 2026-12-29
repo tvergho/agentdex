@@ -6,8 +6,7 @@ import type { Command } from 'commander';
 import { extractFeed, files, reviewExports, type Feed } from '../../adapters/scoped';
 import { createDeterministicId as hash } from '../../adapters/utils';
 import { browse, config, status, lookup, permitted, previous, type State } from '../../db/scoped';
-import { closeConnection, connect, rebuildFtsIndex } from '../../db';
-import { conversationRepo, messageRepo, syncStateRepo } from '../../db/repository';
+import { writeHistory } from '../../db/history';
 import type { NormalizedConversation } from '../../adapters/types';
 
 function atomic(path: string, value: unknown) {
@@ -48,11 +47,10 @@ export async function refresh(home: string, dry = false, purge?: string) {
   mkdirSync(lock);
   const temp = 'gen-' + randomUUID(),
     stage = join(home, temp);
-  const original = process.env.DEX_DATA_DIR;
   let published = false;
   try {
     const before = status(home),
-      state: State = { generation: before.generation, sources: {} };
+      state: State = { generation: before.generation, backend: before.backend, sources: {} };
     if (purge) {
       if (!profile.sources.some((f) => f.account === purge)) throw Error('unknown account');
       profile.purged = [...new Set([...profile.purged, purge])];
@@ -60,7 +58,7 @@ export async function refresh(home: string, dry = false, purge?: string) {
     }
     const feeds = profile.sources.filter((f) => !profile.purged.includes(f.account));
     let changed =
-      !before.generation ||
+      !before.generation || before.backend !== 'sqlite-fts5' ||
       !!purge ||
       Object.keys(before.sources).some((k) => !feeds.some((f) => f.key === k));
     const updates = new Map<string, ReturnType<typeof extractFeed>>();
@@ -132,25 +130,8 @@ export async function refresh(home: string, dry = false, purge?: string) {
       }
       if (!dry) {
         mkdirSync(stage);
-        process.env.DEX_DATA_DIR = stage;
-        await connect();
-        await conversationRepo.bulkUpsert(all.map((r) => r.conversation));
-        const messages = all.flatMap((r) => r.messages);
-        for (let i = 0; i < messages.length; i += 500)
-          await messageRepo.bulkInsert(messages.slice(i, i + 500));
-        if (messages.length) await rebuildFtsIndex();
-        await syncStateRepo.insertInitial(feeds.flatMap((f) => {
-          const success = state.sources[f.key]!.success;
-          return success ? [{
-            source: f.provider,
-            workspacePath: f.workspace,
-            dbPath: f.key,
-            lastSyncedAt: success,
-            lastMtime: Date.parse(success),
-          }] : [];
-        }));
-        if ((await messageRepo.count()) !== messages.length) throw Error('incomplete write');
-        await closeConnection();
+        writeHistory(stage, all);
+        state.backend = 'sqlite-fts5';
         state.generation = temp;
       }
     }
@@ -163,8 +144,6 @@ export async function refresh(home: string, dry = false, purge?: string) {
     return state;
   } finally {
     if (!published && existsSync(stage)) rmSync(stage, { recursive: true, force: true });
-    if (original === undefined) delete process.env.DEX_DATA_DIR;
-    else process.env.DEX_DATA_DIR = original;
     rmSync(lock, { recursive: true });
   }
 }
@@ -199,6 +178,10 @@ export function scoped(program: Command) {
     const f = p.sources.find((item) => item.key === key && !p.purged.includes(item.account));
     if (!f) throw Error('Unknown source');
     print(reviewExports(f, keyword));
+  });
+  program.command('query <json>').action(async (json: string) => {
+    const { compose } = await import('../../db/compose');
+    print(await compose(home, JSON.parse(json)));
   });
   for (const tool of ['conversations', 'messages', 'events'] as const) {
     program.command(tool + ' [json]').action(async (json = '{}') => print(await browse(home, tool, JSON.parse(json))));
