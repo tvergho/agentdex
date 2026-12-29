@@ -237,9 +237,19 @@ The writer checks size, timestamps, inode and WAL metadata, retries failures, an
 Build with a compatible Node version and the matching better-sqlite3 ABI. Run bun run build, bun run typecheck and bun run test:scoped. Keep a consistent backup before migration. To roll back, stop writers, restore the private pre-upgrade profile with its matching launcher and recheck current exclusions before reads. Keep DEX_PROFILE set. Older versions cannot read SQLite generations.
 
 
+#### Bounded batches and context
+
+The opt-in recall server caps compact JSON at 10,240 UTF-8 bytes by default, excluding the RPC envelope. Choose `maxBytes` from 4,096 through 32,768. When a response has a top-level `resume`, send that value on the same connection with the same scope and no requests. Repeat until absent. `first` is the zero-based index of the first returned request. Append rows when this index repeats across pages. Resolve shared references within each response before merging. The outer total counts returned tables, while a table total counts matching hits. Finish the batch before using the table's nextOffset. Oversized individual rows require a larger budget or narrower query. Later requests are validated as they run.
+
+```json
+{"project":"demo","resume":"<token from preceding response>"}
+```
+
+Continuations store request parameters and position for the last 128 tokens per connection. Each use reruns scoped lookups against the pinned snapshot. After expiry, a permission change, or a refresh, start a new search. For `around`, read the flat rows chronologically within each hit. `anchor` identifies the matched turn, `distance` is zero there and signed for surrounding messages. Context can overlap between hits.
+
 #### Reading past the preview
 
-Previews show up to 320 UTF-16 units. Check `truncated`, then send the stable scoped `turn` once with no start. The server combines up to six contiguous pages (12,288 units) in a single read. Pin the generation from discovery if the exact snapshot matters.
+Previews show up to 320 UTF-16 units. Check `truncated`, then send the stable scoped `turn` once with no start. The server combines up to six contiguous pages (12,288 units) in a single read subject to the byte cap. Pin the generation from discovery if the exact snapshot matters.
 
 ```json
 {"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef"}]}
@@ -251,7 +261,9 @@ If the returned message row has a `cursor`, send it as the only field of the nex
 {"requests":[{"cursor":"<copy returned cursor here>"}]}
 ```
 
-For manual random access, `{"turn":"<handle>","start":0}` still selects a single 2,048-unit page. Continue manually with its `nextStart` or switch to automatic continuation with its cursor. Offsets refer to the cleaned UTF-16 text. Boundaries back up if needed to avoid splitting a surrogate pair.
+For manual random access, `{"turn":"<handle>","start":0}` still selects a page of up to 2,048 units. Continue manually with its `nextStart` or switch to automatic continuation with its cursor. Offsets refer to the cleaned UTF-16 text. Boundaries back up if needed to avoid splitting a surrogate pair.
+
+Repeating an automatic turn or cursor page on the same connection returns `alreadyRead: true` and null text with the original continuation metadata. Add `"reread":true` to the turn or cursor request to recover lost output. Explicit offsets always return text. Only the last 128 distinct automatic page keys are remembered. Use `resume` for unfinished batches and `cursor` for more text from an individual message.
 
 #### Shared passages
 

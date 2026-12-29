@@ -13,8 +13,6 @@ export function sharePassages(tables: Table[]) {
     for (const row of rows) {
       const turn = row[turnIndex];
       if (typeof turn !== 'string') continue;
-      const neighbors = row[columns.indexOf('neighbors')];
-      if (neighbors) collect(neighbors as Table);
       for (const key of ['text', 'tail']) {
         const column = columns.indexOf(key);
         const text = row[column];

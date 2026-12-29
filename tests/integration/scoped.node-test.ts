@@ -527,7 +527,10 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   assert.equal(words.total,3);
   assert.deepEqual(field(matches,'followingMessage'),[null,'answer']);
   assert.deepEqual(groups.rows,[['release',1]]);
-  assert.deepEqual(field(field(context,'neighbors')[0],'number'),[2,4]);
+  assert.deepEqual(field(context,'number'),[2,3,4]);
+  assert.deepEqual(field(context,'distance'),[-1,0,1]);
+  assert(field(context,'anchor').every(x=>x===field(context,'turn')[1]));
+  assert.equal(context.total,1);
   assert.deepEqual(field(timeline,'kind'),['patch','command','exit']);
   assert.deepEqual(field(ranked,'originalMessage'),['other']);
   assert.equal((await recall(['red'],{account:'other'}))[0].total,0);
@@ -682,9 +685,10 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
   assert.equal(hit.text,text.slice(hit.start,hit.nextStart));
   assert.equal(hit.originalMessage,'native0');
   assert(hit.truncated && hit.start>0 && hit.tail.endsWith('final correction'));
-  const neighbor=first(first(results[3]).neighbors);
+  const neighbor=first(results[3]);
   assert.equal(neighbor.turn,hit.turn);
-  assert.equal(first(results[3]).truncated,false);
+  assert.equal(neighbor.distance,-1);
+  assert.equal(results[3].rows[1][results[3].columns.indexOf('truncated')],false);
   const turn=hit.turn;
   let start=0, joined='';
   for (let i=0; i<8; i++) {
@@ -698,8 +702,8 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
   assert.equal(joined,text.replace('api_key=HIDDEN','[redacted]'));
   const full=text.replace('api_key=HIDDEN','[redacted]');
   const auto=first((await read([{turn}])).results[0]);
-  assert.equal(auto.text,full.slice(0,12288));
-  assert.equal(auto.nextStart,12288);
+  assert(auto.nextStart < 10240);
+  assert.equal(auto.text,full.slice(0,auto.nextStart));
   const cursor=auto.cursor;
   const rest=first((await read([{cursor}])).results[0]);
   assert.equal(rest.start,auto.nextStart);
@@ -721,12 +725,53 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
     assert.equal(row.nextStart,single.nextStart);
   }
   const again=first((await read([{turn}])).results[0]);
-  assert.equal(again.text,auto.text);
+  assert.equal(again.text,null);
+  assert.equal(again.alreadyRead,true);
+  assert.equal(again.cursor,auto.cursor);
+  assert.equal(first((await read([{cursor}])).results[0]).alreadyRead,true);
+  assert.equal(first((await read([{turn,reread:true}])).results[0]).text,auto.text);
+  assert.equal(first((await read([{cursor,reread:true}])).results[0]).text,rest.text);
+  assert((await call([{find:'short',reread:true}])).isError);
+  assert((await call([{turn}],{maxBytes:100})).isError);
+  const longBatch=Array.from({length:16},()=>({find:'short reply',around:1}));
+  let page=await read(longBatch,{maxBytes:4096});
+  assert(page.resume);
+  const savedResume=page.resume;
+  const resumeCall=(resume:string,extra={})=>client.callTool({name:'recall',arguments:{resume,...extra}});
+  assert((await resumeCall(savedResume,{account:'different'})).isError);
+  assert((await resumeCall(savedResume,{generation:'stale'})).isError);
+  assert((await resumeCall(savedResume,{requests:['a']})).isError);
+  const ids=longBatch.map(()=>[] as string[]);
+  for(let i=0; i<40; i++){
+    assert(Buffer.byteLength(JSON.stringify(page))<=4096);
+    for(const [j,t] of page.results.entries()){
+      for(const r of t.rows) ids[page.first+j].push(r[t.columns.indexOf('originalMessage')]);
+    }
+    if(!page.resume)break;
+    const result=await resumeCall(page.resume);
+    assert(!result.isError);
+    page=JSON.parse(result.content[0].text);
+  }
+  assert(!page.resume);
+  assert.deepEqual(ids,longBatch.map(()=>['native0','native1']));
+  let pos=0, combined='';
+  while(pos<full.length){
+    const part=await read([{turn,start:pos}],{maxBytes:4096});
+    assert(Buffer.byteLength(JSON.stringify(part))<=4096);
+    const item=first(part.results[0]);
+    assert.equal(item.start,pos);
+    assert(item.text.length);
+    combined+=item.text;
+    pos+=item.text.length;
+  }
+  assert.equal(combined,full);
   for (const request of [{turn,find:'query'},{start:1},{turn,start:-1},{turn:'bad'}])
     assert((await call([request])).isError);
   for (const scope of [{generation:'stale'},{account:'other'},{workspace:'elsewhere'}])
     assert((await call([{turn}],scope)).isError);
   profile(['a']);
+  const deniedResume=await resumeCall(savedResume);
+  assert(!JSON.stringify(deniedResume).includes('native0'));
   assert((await call([{cursor}])).isError);
   assert((await call([{turn}])).isError);
 });

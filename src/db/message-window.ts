@@ -21,7 +21,7 @@ function matchStart(text: string, find: string, substring: boolean) {
   return offset;
 }
 
-export function messageWindow(text: string, opts: { find?: string; substring?: boolean; start?: number; auto?: boolean }) {
+export function messageWindow(text: string, opts: { find?: string; substring?: boolean; start?: number; auto?: boolean; byteLimit?: number }) {
   const length = text.length;
   const paging = opts.start !== undefined;
   // The cleaned string is already available. Coalesce contiguous pages
@@ -31,7 +31,20 @@ export function messageWindow(text: string, opts: { find?: string; substring?: b
     ? matchStart(text, opts.find, !!opts.substring) : 0;
   const desired = opts.start ?? match - Math.floor((size - (opts.find?.length ?? 0)) / 2);
   const start = boundary(text, Math.max(0, Math.min(desired, paging ? length : length - size)));
-  const end = boundary(text, Math.min(length, start + size));
+  let end = boundary(text, Math.min(length, start + size));
+  // Count JSON escaping as well as multibyte characters. Leave room for the row metadata.
+  if (paging && opts.byteLimit !== undefined) {
+    const fits = (n: number) => Buffer.byteLength(JSON.stringify(text.slice(start, boundary(text,n)))) <= opts.byteLimit!;
+    if (!fits(end)) {
+      let low = start, high = end;
+      while (high - low > 1) {
+        const mid = Math.floor((low + high) / 2);
+        if (fits(mid)) low = mid;
+        else high = mid;
+      }
+      end = boundary(text, low);
+    }
+  }
   const truncated = start > 0 || end < length;
   return {
     text: text.slice(start, end), truncated,
