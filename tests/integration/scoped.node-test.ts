@@ -104,6 +104,13 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   const route = await call({query:'same'});
   assert.equal(route.kind,'conversations');
   assert.equal(route.total,2);
+  const missed = await call({query:'same',match:'identifier',account:'one'});
+  assert.equal(missed.total,0);
+  assert.deepEqual(missed.results,[]);
+  assert.equal(missed.matchedChats.total,1);
+  assert.equal(missed.matchedChats.results[0].account,'one');
+  assert.equal((await call({query:'"same"'})).matchedChats,undefined);
+  assert.equal((await call({query:'same',match:'identifier',account:'wrong'})).matchedChats,undefined);
   assert.equal(new Set(route.results.map(r=>r.chat)).size,2);
   assert.equal((await call({query:'same',limit:1})).nextOffset,1);
   assert.equal((await call({query:'same',project:'right'})).total,1);
@@ -210,6 +217,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal((await read('conversations', {project:'right'})).total,0);
   assert.equal((await call({ query: 'needle', project: 'right' })).total, 0);
   assert.equal((await call({query:'same',account:'one'})).total,0);
+  assert.equal((await call({query:'same',account:'one',match:'identifier'})).matchedChats,undefined);
   assert.equal((await read('query',{...same,account:'one'})).total,0);
   assert.equal((await read('recent', scope)).total, 0);
   assert.equal((await read('context', expansion)).total, 0);

@@ -239,15 +239,16 @@ export async function lookup(home: string, args: unknown) {
   if (!snapshot) return { total: 0, results: [] };
   const { db, selected, sql, mt } = snapshot;
   try {
-    // Resolve only a bare, exact ID against already authorized chats. Quoting
-    // the ID or choosing an explicit match mode always searches message text.
-    if (q.query && !q.query.includes('"') && q.match === 'default' && !q.chat && !q.conversation &&
+    // Quoted IDs are always text. Explicit match modes keep their text
+    // semantics and get a separate navigation hint only on an empty result.
+    let navigation;
+    if (q.query && !q.query.includes('"') && !q.chat && !q.conversation &&
         !q.role && !q.from && !q.to && !q.groupBy && !q.distinct && !later.length && !excluded.length &&
         !required.length && q.near === undefined && q.view !== 'count' && q.view !== 'ids') {
       const chats = selected.filter(c => c.sourceRef.originalId === q.query || c.id === q.query)
         .sort((a, b) => a.id.localeCompare(b.id));
       if (chats.length) {
-        return {
+        navigation = {
           kind: 'conversations', total: chats.length,
           results: chats.slice(q.offset, q.offset + q.limit).map(c => ({
             ...identity(c), messages: c.messageCount, updated: c.updatedAt,
@@ -255,6 +256,7 @@ export async function lookup(home: string, args: unknown) {
           nextOffset: q.offset + q.limit < chats.length ? q.offset + q.limit : undefined,
           hint: 'Read messages with chat, or pass chat plus keywords to search. Quote the ID for text mentions.',
         };
+        if (q.match === 'default') return navigation;
       }
     }
     // No row projection, ordering or mirror resolution is needed in this case.
@@ -439,6 +441,8 @@ export async function lookup(home: string, args: unknown) {
       .map((h) => ({ ...result(h.c, h.m, h.pos, h.m.id === q.turn, q.start, q.view, q.tail),
         following: h.following && result(h.c, h.following, position(h.following.content.toLowerCase(), later[0]!, q.match === 'identifier'), false, undefined, q.view),
         t3Alias: aliases.get(h.m.id) }));
+    if (!ranked.length && navigation && !q.offset)
+      return { total: 0, results, matchedChats: navigation };
     return { total: ranked.length, results };
   } finally {
     db.close();

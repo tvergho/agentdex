@@ -70,7 +70,7 @@ The examples use the profile above. Each JSON object is the arguments for the na
 
 ### Scoped response changes in 0.7.0-rc.4
 
-A bare, unquoted `search` query equal to an approved native conversation ID or scoped chat handle now returns `kind: "conversations"` with chat metadata. Use the returned `chat` in `messages` to navigate or alongside keywords in `search`. If the same ID occurs in two accounts, both authorized chat handles appear. There is no automatic choice between them. To search for text that happens to be an ID, quote it or specify `match: "substring"`. This shortcut is case-sensitive and applies within your scope and branch. Explicit chat or conversation filters, role or date filters, text constraints, grouping, distinct, ids and count keep message search semantics.
+A bare, unquoted `search` query equal to an approved native conversation ID or scoped chat handle now returns `kind: "conversations"` with chat metadata. Use the returned `chat` in `messages` to navigate or alongside keywords in `search`. If the same ID occurs in two accounts, both authorized chat handles appear. There is no automatic choice between them. To search for text that happens to be an ID, quote it or specify `match: "substring"`. With an explicit identifier or substring match, a text miss on an unquoted ID can include a separate `matchedChats` hint on the first page. The text total remains zero. This shortcut is case-sensitive and applies within your scope and branch. Explicit chat or conversation filters, role or date filters, text constraints, grouping, distinct, ids and count keep message search semantics.
 
 ```json
 {"query":"session-17"}
