@@ -38,7 +38,7 @@ tests/
 │   ├── db.ts           # TestDatabase class for isolated DB tests
 │   ├── temp.ts         # Temporary directory management
 │   ├── cli.ts          # Console/process mocking + setupCliTest
-│   ├── mocks.ts        # Adapter and embedding mocking
+│   ├── mocks.ts        # Adapter mocking
 │   ├── assertions.ts   # Custom file/directory assertions
 │   ├── sources.ts      # Mock source data generators
 │   └── time.ts         # Date/time utilities
@@ -208,10 +208,9 @@ exitMock.restore();
 Mock adapters for sync command testing:
 
 ```typescript
-import { setupSyncMocks, mockEmbeddings } from '../../helpers';
+import { setupSyncMocks } from '../../helpers';
 
 beforeEach(() => {
-  mockEmbeddings(); // Prevent background embedding
   setupSyncMocks([{
     name: Source.Cursor,
     locations: [{ workspacePath: '/test/project' }],

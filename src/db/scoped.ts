@@ -57,6 +57,14 @@ export function permitted(c: Conversation, feeds: Feed[]) {
 }
 export const Query = z.object({
   query: z.string().trim().min(1).max(200).optional(),
+  conversation: z.string().min(1).max(512).optional().describe('Exact original chat ID within the supplied scope'),
+  match: z.enum(['default', 'identifier', 'substring']).default('default').describe(
+    'identifier matches whole code names including punctuation, substring also finds partial names. Both scan the scope.',
+  ),
+  combine: z.enum(['all', 'any']).default('all').describe('Match all terms in one turn or any alternative'),
+  order: z.enum(['relevance', 'newest', 'oldest']).default('relevance'),
+  distinct: z.boolean().default(false).describe('Count matching chats and return the best hit per chat'),
+  start: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe('Character offset within the center turn. Use nextStart for more.'),
   recent: z.boolean().optional().describe(
     'Latest dated turn per session, newest first. Requires exact project, account, workspace and role. No terms or turn. Maximum 6 results. Newer messages may repeat older claims.',
   ),
@@ -78,17 +86,26 @@ export const Query = z.object({
 });
 type Options = z.infer<typeof Query>;
 const columns = ['id', 'conversation_id', 'role', 'content', 'timestamp', 'message_index'];
-async function open(home: string, gen: string) {
+// A published generation is immutable. Cache only its metadata, never access decisions.
+// Reread the profile and reapply permitted() on every lookup, including cache hits.
+let cached: { path: string; conversations: Conversation[] } | undefined;
+async function open(home: string, gen: string, reuse = false) {
   if (!/^gen-[0-9a-f-]+$/.test(gen)) throw Error('invalid generation');
   const path = join(home, gen, 'lancedb');
   if (!existsSync(path)) throw Error('retry during refresh');
   const db = await lance.connect(path);
-  const ct = await db.openTable('conversations');
-  return {
-    db,
-    conversations: (await ct.query().toArray()).map(rowToConversation),
-    mt: await db.openTable('messages'),
-  };
+  try {
+    let conversations = reuse && cached?.path === path ? cached.conversations : undefined;
+    if (!conversations) {
+      const ct = await db.openTable('conversations');
+      conversations = (await ct.query().toArray()).map(rowToConversation);
+      if (reuse) cached = { path, conversations };
+    }
+    return { db, conversations, mt: await db.openTable('messages') };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 export async function previous(home: string, gen: string) {
   const { db, conversations, mt } = await open(home, gen);
@@ -102,10 +119,25 @@ export async function previous(home: string, gen: string) {
   db.close();
   return rows;
 }
-function result(c: Conversation, m: Message, pos: number) {
+function position(value: string, term: string, identifier: boolean) {
+  let i = value.indexOf(term);
+  if (!identifier) return i;
+  const word = /[\p{L}\p{N}\p{M}_$]/u;
+  while (i >= 0) {
+    const end = i + term.length;
+    if (!/[\p{L}\p{N}\p{M}_$]$/u.test(value.slice(Math.max(i - 2, 0), i)) &&
+        !word.test(String.fromCodePoint(value.codePointAt(end) ?? 0))) return i;
+    i = value.indexOf(term, i + 1);
+  }
+  return -1;
+}
+
+function result(c: Conversation, m: Message, pos: number, center: boolean, offset?: number) {
   const s = c.sourceRef.scope!,
     t = s.turns[m.id]!,
-    start = Math.max(0, pos - 85);
+    content = clean(m.content),
+    start = center ? offset ?? 0 : Math.max(0, pos - 85),
+    end = start + (center ? 2048 : 320);
   return {
     provider: c.source,
     account: s.account,
@@ -122,7 +154,9 @@ function result(c: Conversation, m: Message, pos: number) {
     originalMessage: t.originalId,
     parent: t.parent,
     path: s.root + '#' + t.reference,
-    excerpt: clean(m.content).slice(start, start + 320),
+    excerpt: content.slice(start, end),
+    ...(start || end < content.length ? { start, length: content.length } : {}),
+    ...(end < content.length ? { nextStart: end } : {}),
   };
 }
 export async function lookup(home: string, args: unknown) {
@@ -130,6 +164,9 @@ export async function lookup(home: string, args: unknown) {
   const terms = (q.query?.match(/"[^"]+"|\S+/g) || [])
     .map((x) => x.replace(/^"|"$/g, '').trim().toLowerCase())
     .filter(Boolean);
+  if (q.from && q.to && q.from > q.to) throw Error('invalid date range');
+  if (q.start !== undefined && !q.turn) throw Error('start requires a turn');
+  if (q.turn && q.query) throw Error('supply either a turn or a query');
   if (q.recent) {
     if (
       !q.project?.trim() || !q.workspace?.trim() || !q.account?.trim() || !q.role ||
@@ -141,27 +178,32 @@ export async function lookup(home: string, args: unknown) {
   const profile = config(home),
     gen = status(home).generation;
   if (!gen) return { total: 0, results: [] };
-  const feeds = profile.sources.filter((f) => !profile.purged.includes(f.account));
-  const { db, conversations, mt } = await open(home, gen);
+  const feeds = new Map(profile.sources
+    .filter((f) => !profile.purged.includes(f.account))
+    .map((f) => [f.key, f]));
+  const { db, conversations, mt } = await open(home, gen, true);
   try {
     const selected = conversations.filter((c) => {
       const s = c.sourceRef.scope;
+      const feed = s && feeds.get(s.key);
       return (
-        s &&
-        permitted(c, feeds) &&
+        s && feed &&
+        permitted(c, [feed]) &&
         (!q.account || s.account === q.account) &&
         (!q.workspace || s.workspace === q.workspace) &&
         (!q.surface || s.surface === q.surface) &&
         (!q.project || [c.projectName, c.workspacePath].includes(q.project)) &&
         (!q.recent || c.projectName === q.project) &&
+        (!q.conversation || c.sourceRef.originalId === q.conversation) &&
         (!q.provider || c.source === q.provider) &&
         (!q.turn || s.turns[q.turn])
       );
     });
     const byId = new Map(selected.map((c) => [c.id, c]));
     const hits: { m: Message; c: Conversation; score: number; pos: number }[] = [];
-    for (let i = 0; i < selected.length; i += 100) {
-      const ids = selected.slice(i, i + 100).map((c) => c.id);
+    const batchSize = 512;
+    for (let i = 0; i < selected.length; i += batchSize) {
+      const ids = selected.slice(i, i + batchSize).map((c) => c.id);
       if (ids.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid conversation id');
       const where = ["conversation_id IN ('" + ids.join("','") + "')"];
       if (q.role) where.push("role = '" + q.role + "'");
@@ -170,7 +212,7 @@ export async function lookup(home: string, args: unknown) {
       const filter = where.join(' AND ');
       // Token queries use AgentDex FTS. Exact literals and identifiers use the
       // same table's scoped scan to preserve punctuation and substring matches.
-      const token = terms.find((t) => /^[a-z0-9]{3,30}$/.test(t));
+      const token = q.match === 'default' && q.combine === 'all' && terms.find((t) => /^[a-z0-9]{3,30}$/.test(t));
       let rows;
       if (q.recent) {
         // Inspect only metadata to select one row per eligible conversation. Apply the
@@ -226,9 +268,19 @@ export async function lookup(home: string, args: unknown) {
           continue;
         }
         const value = m.content.toLowerCase();
-        if (!terms.every((t) => value.includes(t))) continue;
-        const pos = value.indexOf(terms[0]!);
-        const score = Number(value.includes(terms.join(' '))) + 1 / (1 + value.length / 500);
+        let pos = -1;
+        let count = 0;
+        for (const term of terms) {
+          const index = position(value, term, q.match === 'identifier');
+          if (index < 0) {
+            if (q.combine === 'all') break;
+            continue;
+          }
+          if (pos < 0) pos = index;
+          count++;
+        }
+        if (!count || (q.combine === 'all' && count !== terms.length)) continue;
+        const score = count + Number(value.includes(terms.join(' '))) + 1 / (1 + value.length / 500);
         hits.push({ c, m, pos, score });
       }
     }
@@ -253,16 +305,31 @@ export async function lookup(home: string, args: unknown) {
         mirrored.add(h.m.id);
       }
     }
-    const ranked = hits.filter((h) => !mirrored.has(h.m.id));
+    let ranked = hits.filter((h) => !mirrored.has(h.m.id));
+    if (q.order !== 'relevance' && !q.turn && !q.recent) {
+      const sign = q.order === 'oldest' ? -1 : 1;
+      for (const hit of ranked) {
+        const time = Date.parse(hit.m.timestamp || '');
+        hit.score = Number.isFinite(time) ? sign * time : -Infinity;
+      }
+    }
     ranked.sort(
       (a, b) =>
         b.score - a.score ||
         (b.m.timestamp || '').localeCompare(a.m.timestamp || '') ||
         a.m.id.localeCompare(b.m.id),
     );
+    if (q.distinct && !q.turn) {
+      const seen = new Set<string>();
+      ranked = ranked.filter(({ c }) => {
+        if (seen.has(c.id)) return false;
+        seen.add(c.id);
+        return true;
+      });
+    }
     const results = ranked
       .slice(q.offset, q.offset + (q.turn ? 7 : q.limit))
-      .map((h) => ({ ...result(h.c, h.m, h.pos), t3Alias: aliases.get(h.m.id) }));
+      .map((h) => ({ ...result(h.c, h.m, h.pos, h.m.id === q.turn, q.start), t3Alias: aliases.get(h.m.id) }));
     return { total: ranked.length, results };
   } finally {
     db.close();

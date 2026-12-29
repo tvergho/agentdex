@@ -70,7 +70,7 @@ dex_list({
 
 ```typescript
 dex_search({
-  query: string,              // required - FTS + semantic hybrid
+  query: string,              // required - full-text search
   file?: string,              // filter by file path involvement
   project?: string,           // substring match
   source?: string,            // cursor | claude_code | codex | opencode

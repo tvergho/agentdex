@@ -1,73 +1,11 @@
 import * as lancedb from '@lancedb/lancedb';
 import { getLanceDBPath, getDataDir } from '../utils/config';
 import type { Table } from '@lancedb/lancedb';
-import { EMBEDDING_DIMENSIONS } from '../embeddings/index';
 import { Source } from '../schema/index';
 import { existsSync, writeFileSync, unlinkSync, readFileSync, rmSync, readdirSync } from 'fs';
 import { join } from 'path';
 
 let db: lancedb.Connection | null = null;
-
-// ============ Embed Lock Check for Safe Concurrent Access ============
-// LanceDB crashes when multiple processes access the database concurrently
-// (one writing embeddings, another reading for search). We use file-based
-// locking to coordinate access between processes.
-
-const EMBED_LOCK_FILE = 'embed.lock';
-
-interface EmbedLockInfo {
-  pid: number;
-  startedAt: number;
-}
-
-/**
- * Check if embedding is currently in progress by checking the embed lock file.
- * This is a lightweight check that doesn't require importing the full embeddings module.
- * @param excludeSelf If true, returns false if the current process holds the lock
- */
-export function isEmbedLockHeld(excludeSelf = false): boolean {
-  const lockPath = join(getDataDir(), EMBED_LOCK_FILE);
-  if (!existsSync(lockPath)) {
-    return false;
-  }
-
-  try {
-    const lockData = JSON.parse(readFileSync(lockPath, 'utf-8')) as EmbedLockInfo;
-
-    // If excludeSelf is true and we own the lock, return false
-    if (excludeSelf && lockData.pid === process.pid) {
-      return false;
-    }
-
-    // Check if the process is still running
-    try {
-      process.kill(lockData.pid, 0); // Signal 0 = check if process exists
-      return true; // Process is running, lock is valid
-    } catch {
-      // Process is dead, lock is stale
-      return false;
-    }
-  } catch {
-    return false; // Corrupted lock file
-  }
-}
-
-/**
- * Wait for embedding to finish with a timeout.
- * Returns true if embedding finished (or wasn't running), false if timed out.
- */
-export async function waitForEmbeddingToFinish(timeoutMs = 5000, checkIntervalMs = 200): Promise<boolean> {
-  const startTime = Date.now();
-
-  while (isEmbedLockHeld()) {
-    if (Date.now() - startTime > timeoutMs) {
-      return false; // Timed out
-    }
-    await new Promise(resolve => setTimeout(resolve, checkIntervalMs));
-  }
-
-  return true;
-}
 
 // ============ Retry Logic for LanceDB Commit Conflicts ============
 
@@ -336,11 +274,11 @@ async function preflightDatabaseCheck(dbPath: string, timeoutMs = 5000): Promise
 
 /**
  * Clean up stale application lock files.
- * These locks are used to prevent concurrent sync/embed operations.
+ * These locks are used to prevent concurrent sync operations.
  */
 function cleanupStaleAppLocks(): void {
   const dataDir = getDataDir();
-  const lockFiles = ['sync.lock', 'embed.lock'];
+  const lockFiles = ['sync.lock'];
 
   for (const lockFile of lockFiles) {
     const lockPath = join(dataDir, lockFile);
@@ -429,10 +367,6 @@ export async function connect(): Promise<lancedb.Connection> {
 
   const dbPath = getLanceDBPath();
   console.error('[db] Connecting to LanceDB at', dbPath);
-
-  // Note: We don't block on embedding anymore. The embed process closes its
-  // connection between batches, allowing readers to connect. If there's a
-  // collision, LanceDB may error but we handle that with retry logic.
 
   // Set up a watchdog timer that will force-exit if connection takes too long
   // This catches cases where LanceDB hangs in native code (no JS error possible)
@@ -576,7 +510,7 @@ export async function getMessagesTable(): Promise<Table> {
 
 /**
  * Get a fresh messages table reference for read operations.
- * Re-opens the table to get the latest data (including recent embeddings).
+ * Re-opens the table to get the latest data.
  */
 export async function getFreshMessagesTable(): Promise<Table> {
   // Ensure we have a connection
@@ -736,10 +670,10 @@ async function ensureTables(): Promise<void> {
     await conversationsTable.delete("id = '_placeholder_'");
   }
 
-  // Messages table - primary search target with vector embeddings
+  // Messages table - primary search target
   const messageColumns = [
     'id', 'conversation_id', 'role', 'content', 'indexed_content', 'timestamp',
-    'message_index', 'vector', 'input_tokens', 'output_tokens',
+    'message_index', 'input_tokens', 'output_tokens',
     'cache_creation_tokens', 'cache_read_tokens', 'total_lines_added', 'total_lines_removed',
     'is_compact_summary', 'git_snapshot',
   ];
@@ -761,7 +695,6 @@ async function ensureTables(): Promise<void> {
         indexed_content: '',
         timestamp: '',
         message_index: 0,
-        vector: new Array(EMBEDDING_DIMENSIONS).fill(0),
         input_tokens: 0,
         output_tokens: 0,
         cache_creation_tokens: 0,
@@ -773,7 +706,7 @@ async function ensureTables(): Promise<void> {
       },
     ]);
     await messagesTable.delete("id = '_placeholder_'");
-    // Note: FTS and vector indexes will be created/rebuilt after sync when data exists
+    // Note: FTS indexes will be created/rebuilt after sync when data exists
   }
 
   // Tool calls table
@@ -989,19 +922,6 @@ export function stripToolOutputs(text: string): string {
   return text.replace(toolBlockPattern, '\n').trim();
 }
 
-export async function rebuildVectorIndex(): Promise<void> {
-  const table = await getMessagesTable();
-
-  // Create IVF-PQ vector index for efficient similarity search
-  await table.createIndex('vector', {
-    config: lancedb.Index.ivfPq({
-      numPartitions: 256,
-      numSubVectors: 16,
-    }),
-    replace: true,
-  });
-}
-
 /**
  * Create scalar indexes on frequently filtered columns.
  * This speeds up .where() queries on conversation_id, file_path, etc.
@@ -1068,7 +988,7 @@ export async function compactMessagesTable(): Promise<void> {
 /**
  * Clean up old versions from all tables to reclaim disk space.
  * LanceDB is append-only and keeps historical versions. After many mergeInsert
- * operations (like during embedding), this can cause massive storage bloat.
+ * operations, this can cause massive storage bloat.
  *
  * IMPORTANT: We keep versions for 5 minutes to allow in-flight queries to complete.
  * Deleting versions immediately (cleanupOlderThan: new Date()) causes race conditions
@@ -1113,60 +1033,6 @@ export async function cleanupOldVersions(): Promise<{ bytesRemoved: number; vers
   }
 
   return { bytesRemoved: totalBytesRemoved, versionsRemoved: totalVersionsRemoved };
-}
-
-export async function needsVectorMigration(): Promise<boolean> {
-  const table = await getMessagesTable();
-
-  // Check if the table has a vector column by trying to get schema
-  try {
-    const schema = await table.schema();
-    const hasVector = schema.fields.some((f) => f.name === 'vector');
-    return !hasVector;
-  } catch {
-    return true;
-  }
-}
-
-export async function dropMessagesTable(): Promise<void> {
-  if (!db) {
-    await connect();
-  }
-  await db!.dropTable('messages');
-  messagesTable = null;
-}
-
-export async function recreateMessagesTable(): Promise<void> {
-  if (!db) {
-    await connect();
-  }
-
-  // Drop and recreate with vector column
-  const existingTables = await db!.tableNames();
-  if (existingTables.includes('messages')) {
-    await db!.dropTable('messages');
-  }
-
-  messagesTable = await db!.createTable('messages', [
-    {
-      id: '_placeholder_',
-      conversation_id: '',
-      role: 'user',
-      content: '',
-      timestamp: '',
-      message_index: 0,
-      vector: new Array(EMBEDDING_DIMENSIONS).fill(0),
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_creation_tokens: 0,
-      cache_read_tokens: 0,
-      total_lines_added: 0,
-      total_lines_removed: 0,
-      is_compact_summary: false,
-      git_snapshot: '',
-    },
-  ]);
-  await messagesTable.delete("id = '_placeholder_'");
 }
 
 /**

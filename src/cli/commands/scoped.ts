@@ -139,17 +139,16 @@ export async function refresh(home: string, dry = false, purge?: string) {
         for (let i = 0; i < messages.length; i += 500)
           await messageRepo.bulkInsert(messages.slice(i, i + 500));
         if (messages.length) await rebuildFtsIndex();
-        for (const f of feeds) {
-          const s = state.sources[f.key]!;
-          if (s.success)
-            await syncStateRepo.set({
-              source: f.provider,
-              workspacePath: f.workspace,
-              dbPath: f.key,
-              lastSyncedAt: s.success,
-              lastMtime: Date.parse(s.success),
-            });
-        }
+        await syncStateRepo.insertInitial(feeds.flatMap((f) => {
+          const success = state.sources[f.key]!.success;
+          return success ? [{
+            source: f.provider,
+            workspacePath: f.workspace,
+            dbPath: f.key,
+            lastSyncedAt: success,
+            lastMtime: Date.parse(success),
+          }] : [];
+        }));
         if ((await messageRepo.count()) !== messages.length) throw Error('incomplete write');
         await closeConnection();
         state.generation = temp;
@@ -201,7 +200,7 @@ export function scoped(program: Command) {
     if (!f) throw Error('Unknown source');
     print(reviewExports(f, keyword));
   });
-  const search = program.command('search [terms...]');
+  const search = program.command('search [terms...]').option('--distinct');
   for (const key of [
     'account',
     'workspace',
@@ -215,6 +214,11 @@ export function scoped(program: Command) {
     'limit',
     'turn',
     'radius',
+    'conversation',
+    'match',
+    'combine',
+    'order',
+    'start',
   ])
     search.option('--' + key + ' <value>');
   search.action(async (terms: string[], opts) =>

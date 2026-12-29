@@ -1,6 +1,6 @@
 # Scoped AgentDex profiles
 
-Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the original CLI, semantic search and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, purge and serve. The scoped MCP endpoint offers three read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
+Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, purge and serve. The scoped MCP endpoint offers three read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
 
 ## Create a profile
 
@@ -54,7 +54,10 @@ dex sync
 dex status
 dex search '"example phrase"' --project demo --from 2025-01-01
 dex search identifier_like_this --provider chatgpt --account personal --role user
+dex search 'parse_id' --match identifier --role user --order newest --distinct
+dex search retry backoff --combine any --conversation example-chat
 dex search --turn <returned-turn-hash> --radius 2
+dex search --turn <returned-turn-hash> --radius 0 --start 2048
 dex serve
 dex purge <alias> --confirm <alias>
 ```
@@ -70,6 +73,14 @@ The examples use the profile above. Each JSON object is the arguments for the na
 ```json
 {"project":"demo","query":"cache invalidation","limit":3}
 ```
+
+The default search uses the full-text index when a suitable word is present. A partial word may miss. Use `match: "substring"` for fragments or `match: "identifier"` for a literal bounded by characters outside letters, marks, digits, underscore and dollar. Punctuation inside a term is significant. Both modes scan the selected scope. All terms are case-insensitive. Double quotes group phrases. Use `combine: "any"` to match alternatives. Narrow by exact original `conversation` ID and scope together since IDs may repeat across accounts.
+
+```json
+{"project":"demo","role":"user","query":"retry_count retryLimit","match":"identifier","combine":"any","order":"newest","distinct":true}
+```
+
+Use `order` of `newest` or `oldest` to sort dated matches first. Otherwise relevance wins. With `distinct: true` the first ranked match per conversation survives and `total` counts chats. Use `offset` and `limit` for pages of up to 20. Search hits contain at most 320 characters. For more, pass their `turn` to context with radius zero. The center returns up to 2048 characters. Pass `nextStart` as `start` for the next slice of the same cleaned turn. These offsets use UTF-16 code units, independent of the result offset. Use start zero to read from the beginning. Search by turn and by terms are separate requests.
 
 **recent** returns the latest dated message for the requested role in each eligible conversation, newest first. Supply the exact profile project name, account, workspace and role (`user` or `assistant`). The page size is one to six, default six. Optional provider, surface and date filters narrow the messages before the newest one is chosen. Undated messages are skipped. If timestamps tie in a chat, the later message in source order wins.
 

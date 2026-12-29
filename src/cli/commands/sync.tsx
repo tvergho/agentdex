@@ -4,17 +4,10 @@
  * Usage: dex sync [--force] [--source <name>]
  *
  * Detects and syncs from: Cursor, Claude Code, Codex
- * Spawns background embedding worker after sync completes
  */
 
 import React, { useState, useEffect } from 'react';
 import { render, Box, Text } from 'ink';
-import { exec } from 'child_process';
-import { promisify } from 'util';
-import { spawnBackgroundCommand, spawnBackgroundCommandWithRetry } from '../../utils/spawn';
-import { isEmbeddingInProgress } from '../../embeddings/index';
-
-const execAsync = promisify(exec);
 import { adapters } from '../../adapters/index';
 import type { SourceLocation, NormalizedConversation } from '../../adapters/types';
 import {
@@ -23,7 +16,6 @@ import {
   rebuildScalarIndexes,
   acquireSyncLock,
   releaseSyncLock,
-  getMessagesTable,
 } from '../../db/index';
 import {
   conversationRepo,
@@ -34,65 +26,11 @@ import {
   messageFilesRepo,
   fileEditsRepo,
 } from '../../db/repository';
-import {
-  setEmbeddingProgress,
-  clearEmbeddingProgress,
-  EMBEDDING_DIMENSIONS,
-  needsEmbeddingRecovery,
-  resetEmbeddingError,
-} from '../../embeddings/index';
 import { printRichSummary } from './stats';
 import { loadConfig } from '../../config/index.js';
 import { enrichUntitledConversations } from '../../features/enrichment/index.js';
 import { updateSyncCache, getMessagesSinceLastIndex } from '../../utils/sync-cache';
 import { syncCursorBillingSilent } from './billing';
-
-/**
- * Count messages that still need embedding (have zero vectors or wrong dimensions).
- */
-async function countPendingEmbeddings(): Promise<number> {
-  try {
-    const table = await getMessagesTable();
-    const allMessages = await table.query().select(['vector']).toArray();
-
-    return allMessages.filter((row) => {
-      const vector = row.vector;
-      if (!vector) return true;
-      const arr = Array.isArray(vector) ? vector : Array.from(vector as Float32Array);
-      // Check for zero vectors OR wrong dimensions (model changed)
-      if (arr.length !== EMBEDDING_DIMENSIONS) return true;
-      return arr.every((v) => v === 0);
-    }).length;
-  } catch {
-    return 0;
-  }
-}
-
-/**
- * Kill any running embedding processes to prevent LanceDB commit conflicts.
- * The embedding worker will be restarted after sync completes.
- * Also resets the progress state so the worker can be respawned.
- */
-async function killEmbeddingProcesses(): Promise<void> {
-  try {
-    // Find and kill any bun processes running embed.ts
-    // This is platform-specific but works on macOS/Linux
-    if (process.platform !== 'win32') {
-      await execAsync('pkill -f "dex embed" 2>/dev/null; pkill -f "embed\\.ts" 2>/dev/null; pkill -f "node.*embed" 2>/dev/null; pkill -f "bun.*embed" 2>/dev/null; true').catch(() => {});
-    }
-    // Also kill any llama-server processes that might be running
-    if (process.platform !== 'win32') {
-      await execAsync('pkill -f "llama-server" 2>/dev/null || true').catch(() => {});
-    }
-  } catch {
-    // Ignore errors - process may not exist
-  }
-
-  // Reset the progress file status since we just killed any running process.
-  // The embed worker determines what to embed by checking for zero vectors,
-  // so it will correctly resume from where it left off.
-  clearEmbeddingProgress();
-}
 
 export interface SyncProgress {
   phase:
@@ -113,7 +51,6 @@ export interface SyncProgress {
   conversationsSkipped: number;
   messagesIndexed: number;
   error?: string;
-  embeddingStarted?: boolean;
   extractionProgress?: { current: number; total: number };
   enrichmentProgress?: { current: number; total: number };
 }
@@ -190,11 +127,6 @@ function SyncUI({ progress }: { progress: SyncProgress }) {
           {progress.projectsProcessed} projects, {progress.conversationsIndexed} conversations,{' '}
           {progress.messagesIndexed} messages
         </Text>
-        {progress.embeddingStarted && (
-          <Text color="cyan">
-            Embeddings generating in background. Run "dex status" to check progress.
-          </Text>
-        )}
       </Box>
     );
   }
@@ -246,20 +178,6 @@ function SyncUI({ progress }: { progress: SyncProgress }) {
   );
 }
 
-async function spawnBackgroundEmbedding(): Promise<boolean> {
-  // Check if embedding is already running to prevent duplicate processes
-  if (isEmbeddingInProgress()) {
-    return true;
-  }
-  // Spawn background embedding process with low priority (nice 19 = lowest priority)
-  // This minimizes impact on user's foreground work
-  // Use retry mechanism to ensure the process actually starts
-  return spawnBackgroundCommandWithRetry('embed', 'embed', {
-    maxRetries: 3,
-    verifyDelayMs: 1500,
-  });
-}
-
 export async function runSync(
   options: SyncOptions,
   onProgress: (progress: SyncProgress) => void
@@ -273,12 +191,6 @@ export async function runSync(
     conversationsSkipped: 0,
     messagesIndexed: 0,
   };
-
-  // Auto-recover from embedding errors before sync
-  // This ensures embedding can restart after crashes or interruptions
-  if (needsEmbeddingRecovery()) {
-    resetEmbeddingError();
-  }
 
   // Try to acquire sync lock to prevent concurrent operations
   if (!acquireSyncLock()) {
@@ -483,10 +395,6 @@ export async function runSync(
     let existingIds = new Set<string>();
 
     if (options.force) {
-      // Kill any running embedding processes to prevent conflicts during sync
-      // Only kill if we're actually going to modify the database (force mode with data)
-      await killEmbeddingProcesses();
-
       // Force mode: delete all existing data and re-sync everything
       // Track what to delete by source
       const deleteBySource = new Map<string, Set<string>>();
@@ -555,9 +463,6 @@ export async function runSync(
 
       // For updated conversations, delete old data first
       if (updatedConversations.length > 0) {
-        // Kill embedding processes since we're modifying the database
-        await killEmbeddingProcesses();
-
         const updatedIds = updatedConversations.map((c) => c.normalized.conversation.id);
 
         // Delete old messages, tool calls, files, etc. for updated conversations
@@ -579,20 +484,7 @@ export async function runSync(
       conversationsToSync = [...newConversations, ...updatedConversations];
     }
 
-    // If nothing new to sync, still check for pending embeddings before exiting
     if (conversationsToSync.length === 0) {
-      // Check for pending embeddings even if no new conversations
-      const pendingEmbeddings = await countPendingEmbeddings();
-      if (pendingEmbeddings > 0) {
-        setEmbeddingProgress({
-          status: 'idle',
-          total: pendingEmbeddings,
-          completed: 0,
-        });
-        const started = await spawnBackgroundEmbedding();
-        progress.embeddingStarted = started;
-      }
-
       updateSyncCache(0, false);
 
       progress.phase = 'done';
@@ -601,12 +493,6 @@ export async function runSync(
       progress.messagesIndexed = 0;
       onProgress({ ...progress });
       return;
-    }
-
-    // For incremental mode, kill embedding processes only if we have work to do
-    // (Force mode already killed processes above before deletions)
-    if (!options.force) {
-      await killEmbeddingProcesses();
     }
 
     // ========== PHASE 3: Collect data from NEW conversations only ==========
@@ -723,21 +609,6 @@ export async function runSync(
       }
     }
 
-    // ========== PHASE 6b: Spawn embedding worker if needed ==========
-    // Check for pending embeddings (messages with zero vectors).
-    // This handles both new messages and previously interrupted embedding runs.
-    const pendingEmbeddings = await countPendingEmbeddings();
-    if (pendingEmbeddings > 0) {
-      setEmbeddingProgress({
-        status: 'idle',
-        total: pendingEmbeddings,
-        completed: 0,
-      });
-
-      const started = await spawnBackgroundEmbedding();
-      progress.embeddingStarted = started;
-    }
-
     // ========== PHASE 6c: Sync Cursor billing (silent, non-blocking) ==========
     try {
       const billingResult = await syncCursorBillingSilent();
@@ -777,9 +648,6 @@ export async function runSync(
     progress.currentProject = undefined;
     onProgress({ ...progress });
 
-    // Note: We no longer force exit here. The caller (SyncApp) will handle process exit
-    // after the UI has properly rendered. This avoids race conditions where the embed
-    // process spawn might not complete before exit.
   } catch (error) {
     progress.phase = 'error';
     progress.error = error instanceof Error ? error.message : String(error);
@@ -806,7 +674,6 @@ function SyncApp({ options }: { options: SyncOptions }) {
     runSync(options, setProgress)
       .then(() => {
         // Give UI time to render final state, then exit
-        // The embed process is already spawned and detached by runSync
         setTimeout(() => process.exit(0), 500);
       })
       .catch(() => {

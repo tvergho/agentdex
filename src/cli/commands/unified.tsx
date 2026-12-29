@@ -17,9 +17,8 @@ import { Box, Text, useInput, useApp } from 'ink';
 import { withFullScreen, useScreenSize } from 'fullscreen-ink';
 import { connect, getMessagesTable } from '../../db/index';
 import { conversationRepo, search, searchByFilePath, getFileMatchesForConversations } from '../../db/repository';
-import { spawnDexCommand, spawnBackgroundCommand } from '../../utils/spawn';
+import { spawnDexCommand } from '../../utils/spawn';
 import { quickNeedsSync } from '../../utils/sync-cache';
-import { getEmbeddingProgress, isEmbeddingInProgress, warmupQueryServer, stopQueryServer, needsEmbeddingRecovery, resetEmbeddingError } from '../../embeddings/index';
 
 // Get conversation count via child process to avoid blocking UI
 function getCountInBackground(): Promise<number> {
@@ -155,7 +154,6 @@ interface FirstLoadSyncProgress {
   conversationsIndexed: number;
   conversationsSkipped: number;
   messagesIndexed: number;
-  embeddingStarted?: boolean;
   extractionProgress?: { current: number; total: number };
   errorMessage?: string;
 }
@@ -238,10 +236,6 @@ function runSyncBlocking(
         progress.messagesIndexed = parseInt(countsMatch[5]!, 10);
       }
 
-      // Check if embedding started
-      if (text.includes('Embeddings generating')) {
-        progress.embeddingStarted = true;
-      }
 
       onProgress({ ...progress });
     });
@@ -762,32 +756,16 @@ function UnifiedApp() {
     if (syncStartedRef.current) return;
     syncStartedRef.current = true;
 
-    // Auto-recover from embedding errors or stale status
-    // This ensures embedding resumes after crashes or interruptions
-    if (needsEmbeddingRecovery()) {
-      resetEmbeddingError();
-    }
-
     // Quick check if sync is needed (O(4) stat calls, no LanceDB)
     if (!quickNeedsSync()) {
       setSyncStatus({ phase: 'done' });
 
-      // Even if sync is skipped, spawn embed worker for pending embeddings
-      if (!isEmbeddingInProgress()) {
-        if (needsEmbeddingRecovery()) {
-          resetEmbeddingError();
-        }
-        spawnBackgroundCommand('embed');
-      }
       return;
     }
 
     setSyncStatus({ phase: 'syncing', message: 'Syncing...' });
 
     // Run sync in separate child process to avoid blocking UI
-    // Note: sync process will respawn embed worker when it completes
-    // We intentionally do NOT spawn embed in parallel here - that causes
-    // LanceDB commit conflicts and slows down both processes.
     runSyncInBackground((result, error) => {
       if (result) {
         setConversationCount(result.newCount);
@@ -822,8 +800,6 @@ function UnifiedApp() {
           setConversationCount(result?.newCount ?? count);
           setFirstLoadComplete(true);
           setSyncStatus({ phase: 'done', newConversations: result?.newCount ?? count });
-          // Pre-warm llama-server for fast searches
-          warmupQueryServer();
         } catch (err) {
           // DB connection failed - still show UI
           setFirstLoadComplete(true);
@@ -846,8 +822,6 @@ function UnifiedApp() {
           const count = await conversationRepo.count();
           setConversationCount(count);
           startBackgroundSync();
-          // Pre-warm llama-server for fast searches
-          warmupQueryServer();
         })();
       }
     });
@@ -1066,8 +1040,6 @@ function UnifiedApp() {
 
     // Quit from home/list (but not from deeper views)
     if (input === 'q' && (unifiedViewMode === 'home' || unifiedViewMode === 'list')) {
-      // Stop llama-server before exit
-      stopQueryServer();
       exit();
       // Force exit after short delay to avoid hanging on open connections
       setTimeout(() => process.exit(0), 100);
@@ -1423,18 +1395,7 @@ export async function unifiedCommand(): Promise<void> {
     return;
   }
 
-  // Cleanup llama-server on exit signals
-  const cleanup = () => {
-    stopQueryServer();
-    process.exit(0);
-  };
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
-
   const app = withFullScreen(<UnifiedApp />);
   await app.start();
   await app.waitUntilExit();
-
-  // Cleanup after normal exit
-  await stopQueryServer();
 }

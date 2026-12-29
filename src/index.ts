@@ -29,23 +29,6 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 import { Command } from 'commander';
 import { createRequire } from 'module';
 import { scoped } from './cli/commands/scoped';
-import { syncCommand } from './cli/commands/sync';
-import { searchCommand } from './cli/commands/search';
-import { listCommand } from './cli/commands/list';
-import { showCommand } from './cli/commands/show';
-import { statusCommand } from './cli/commands/status';
-import { statsCommand } from './cli/commands/stats';
-import { exportCommand } from './cli/commands/export';
-import { backupCommand } from './cli/commands/backup';
-import { importCommand } from './cli/commands/import';
-import { unifiedCommand } from './cli/commands/unified';
-import { configCommand } from './cli/commands/config';
-import { embedCommand } from './cli/commands/embed';
-import { chatCommand } from './cli/commands/chat';
-import { billingImportCommand, billingStatsCommand, billingSyncCommand } from './cli/commands/billing';
-import { reviewCommand } from './cli/commands/review';
-import { reflectCommand } from './cli/commands/reflect';
-
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
 
@@ -57,6 +40,26 @@ const program = new Command()
 if (process.env.DEX_PROFILE !== undefined) {
   scoped(program);
 } else {
+  const {
+    syncCommand,
+    searchCommand,
+    listCommand,
+    showCommand,
+    statusCommand,
+    statsCommand,
+    exportCommand,
+    backupCommand,
+    importCommand,
+    unifiedCommand,
+    configCommand,
+    chatCommand,
+    billingImportCommand,
+    billingStatsCommand,
+    billingSyncCommand,
+    reviewCommand,
+    reflectCommand,
+  } = await import('./cli/commands/standard');
+
   program
     .command('sync')
     .description('Index conversations from all sources')
@@ -102,7 +105,7 @@ if (process.env.DEX_PROFILE !== undefined) {
 
   program
     .command('status')
-    .description('Check embedding generation progress')
+    .description('Show indexed conversation and message counts')
     .action(statusCommand);
 
   program
@@ -234,12 +237,6 @@ if (process.env.DEX_PROFILE !== undefined) {
       await startMcpServer();
     });
 
-  // Internal command for background embedding (hidden from help)
-  program
-    .command('embed', { hidden: true })
-    .option('--benchmark', 'Run benchmark to find optimal settings')
-    .action(embedCommand);
-
   // Internal command for getting counts (used by unified.tsx background checks)
   program
     .command('count', { hidden: true })
@@ -261,7 +258,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     });
 
   // Default action when no subcommand is provided
-  program.action(async () => {
+  program.allowExcessArguments(false).action(async () => {
     await unifiedCommand();
   });
 }

@@ -1,4 +1,6 @@
-# Dex - Complete Project Documentation
+# Historical Dex source snapshot
+
+This archive describes a retired implementation. For current search and setup, follow the [README](../README.md) and [scoped guide](scoped-history.md).
 
 **Local search engine for your AI coding conversations.**
 

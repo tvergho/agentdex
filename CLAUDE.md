@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-agentdex is a local search engine for coding agent conversations. It indexes conversations from various AI coding tools (Cursor, Claude Code, Codex, OpenCode) into a local LanceDB database with full-text and semantic search.
+agentdex is a local search engine for coding agent conversations. It indexes conversations from various AI coding tools (Cursor, Claude Code, Codex, OpenCode) into a local LanceDB database with full-text search.
 
 ## Tech Stack
 
 - **Runtime**: Bun (preferred) or Node.js with tsx
 - **Language**: TypeScript (strict mode)
-- **Database**: LanceDB (embedded vector/FTS database)
+- **Database**: LanceDB (local FTS database)
 - **UI**: Ink (React for CLI) + fullscreen-ink for terminal UI
 - **Schema Validation**: Zod
 - **MCP**: Model Context Protocol server for AI agent integration
@@ -31,7 +31,7 @@ src/
 │   │   ├── list.tsx    # List conversations (non-TTY fallback)
 │   │   ├── show.tsx    # Show single conversation
 │   │   ├── sync.tsx    # Sync data from sources
-│   │   ├── status.tsx  # Embedding progress status
+│   │   ├── status.tsx  # Indexed counts
 │   │   ├── stats.tsx   # Analytics dashboard with 6 tabs
 │   │   ├── config.tsx  # Provider settings TUI
 │   │   ├── chat.ts     # AI chat with dex integration
@@ -42,7 +42,6 @@ src/
 │   │   ├── backup.ts   # Full database backup (JSON)
 │   │   ├── import.ts   # Import from backup
 │   │   ├── billing.ts  # Cursor billing commands
-│   │   └── embed.ts    # Background embedding worker
 │   ├── components/     # Reusable UI components
 │   │   ├── ConversationView.tsx
 │   │   ├── MessageDetailView.tsx
@@ -74,9 +73,6 @@ src/
 │   ├── format.ts       # Shared formatting utilities
 │   ├── export.ts       # Export utilities (markdown generation)
 │   └── platform.ts     # OS detection
-├── embeddings/         # Vector embedding generation
-│   ├── index.ts        # Embedding orchestration
-│   └── llama-server.ts # llama-server integration
 └── index.ts            # CLI entry point (Commander.js)
 ```
 
@@ -92,7 +88,7 @@ dex search --file auth.ts       # Search by file path
 dex search "bug" --file auth.ts # Combined content + file search
 dex list                        # List all conversations
 dex show <id>                   # Show a specific conversation
-dex status                      # Check embedding progress
+dex status                      # Check indexed counts
 dex stats                       # Interactive analytics dashboard
 dex stats --summary             # Quick non-interactive summary
 dex config                      # Provider settings TUI
@@ -117,15 +113,13 @@ dex billing stats               # View billing analytics
 
 # Hidden/internal
 dex serve                       # Start MCP server (usually auto-launched)
-dex embed                       # Background embedding worker
-dex embed --benchmark           # Benchmark batch sizes
 dex count --messages            # Count messages (internal)
 
 # Development
 bun run typecheck               # Run TypeScript type checking
 bun run lint                    # Run ESLint
 bun run lint:fix                # Auto-fix lint issues
-bun run reset                   # Reset database and embedding config
+bun run reset                   # Reset database
 ```
 
 ## Architecture Patterns
@@ -139,7 +133,7 @@ Each source (Cursor, Claude Code, etc.) implements `SourceAdapter`:
 
 ### Database Schema
 - **conversations** - Top-level metadata (title, source, timestamps, project, tokens, git info)
-- **messages** - Individual messages with FTS index and vector embeddings
+- **messages** - Individual messages with FTS index
 - **tool_calls** - Tool invocations (file edits, commands)
 - **conversation_files** - Files associated with conversations (role: context/edited/mentioned)
 - **message_files** - Files associated with specific messages
@@ -171,7 +165,7 @@ Four-level navigation pattern:
 | `dex show <id>` | `show.tsx` | Single conversation viewer |
 | `dex stats` | `stats.tsx` | Analytics dashboard with 6 tabs |
 | `dex config` | `config.tsx` | Provider settings and credentials |
-| `dex status` | `status.tsx` | Embedding progress display |
+| `dex status` | `status.tsx` | Indexed counts |
 
 ### Stats Dashboard Tabs
 
@@ -246,7 +240,7 @@ The MCP server (`src/mcp/server.ts`) exposes tools for AI agent integration:
 |------|-------------|
 | `stats` | Get overview statistics (counts, date range, sources) |
 | `list` | Browse conversations with filters (project, source, branch, date) |
-| `search` | Hybrid search (FTS + semantic) with file filtering |
+| `search` | Full-text search with file filtering |
 | `get` | Retrieve conversation content in various formats |
 | `pr_reviews` | Browse GitHub PR review comments |
 
@@ -255,9 +249,8 @@ All tools support `branch` filtering for git-aware queries.
 ## Search Capabilities
 
 ### Search Modes
-1. **Hybrid Search** (default) - FTS + semantic vector search with RRF reranking
-2. **Full-Text Search** (fallback) - LanceDB FTS when semantic unavailable
-3. **Substring Matching** (last resort) - Client-side when FTS corrupted
+1. **Full-text search** uses LanceDB FTS.
+2. **Substring Matching** (last resort) - Client-side when FTS corrupted
 
 ### Search Filters
 - `--file <pattern>` - File path involvement (substring match)
@@ -329,16 +322,6 @@ LanceDB schema is defined by the first row inserted. To add new columns:
 5. **Update `src/db/repository.ts`** - Add columns to insert/upsert and return mappings
 6. **Delete database and re-sync** - `rm -rf ~/.dex/lancedb && bun run dev sync --force`
 
-## Embeddings
-
-Background embedding generation for semantic search:
-- **Model**: `Qwen3-Embedding-0.6B` (1024 dimensions) via llama-server
-- **GPU acceleration**: Metal on macOS (`--n-gpu-layers 99`), flash attention enabled
-- **Auto-benchmark**: On first run, tests batch sizes to find optimal config
-- **Process lock**: Prevents duplicate embedding processes
-- **Progress tracking**: `~/.dex/embedding-progress.json`
-- **Config**: `~/.dex/embed-config.json`
-
 ### FTS Index Recovery
 Automatic detection and repair of "fragment not found" errors:
 1. Detect corruption
@@ -391,7 +374,7 @@ tests/
 │   ├── db.ts               # TestDatabase for isolated DB tests
 │   ├── temp.ts             # Temporary directory management
 │   ├── cli.ts              # Console/process mocking
-│   ├── mocks.ts            # Adapter and embedding mocks
+│   ├── mocks.ts            # Adapter mocks
 │   └── assertions.ts       # Custom file assertions
 ├── unit/                   # Pure function tests
 └── integration/            # Tests with I/O

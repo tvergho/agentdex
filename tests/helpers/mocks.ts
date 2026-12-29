@@ -127,22 +127,6 @@ export function mockNoSources() {
   }]);
 }
 
-// ============ Embedding Mocking ============
-
-/**
- * Mock embedding module to prevent background processes
- */
-export function mockEmbeddings() {
-  const mockModule = {
-    setEmbeddingProgress: () => {},
-    clearEmbeddingProgress: () => {},
-    EMBEDDING_DIMENSIONS: 768,
-  };
-  
-  mock.module('../../src/embeddings/index', () => mockModule);
-  mock.module('../../../src/embeddings/index', () => mockModule);
-}
-
 // ============ Spawn Mocking ============
 
 /**
@@ -150,11 +134,7 @@ export function mockEmbeddings() {
  */
 export function mockSpawn() {
   const mockModule = {
-    spawnBackgroundCommand: () => {},
-    spawnBackgroundCommandWithRetry: async () => true,
     spawnDexCommand: () => ({ unref: () => {}, on: () => {} }),
-    buildDexCommandForShell: () => ({ cmd: 'sh', shellCommand: 'true' }),
-    isProcessRunning: () => false,
     runtimeCmd: 'node',
   };
   
@@ -168,7 +148,6 @@ export function mockSpawn() {
  * Standard test setup for sync command tests
  */
 export function setupSyncMocks(adapterConfigs: MockAdapterConfig[]) {
-  mockEmbeddings();
   mockSpawn();
   mockAdapters(adapterConfigs);
 }

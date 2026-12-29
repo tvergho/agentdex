@@ -30,8 +30,6 @@ import {
   type BillingEvent,
   FileEdit,
 } from '../schema/index';
-import { EMBEDDING_DIMENSIONS, embedQuery } from '../embeddings/index';
-import { rerankers } from '@lancedb/lancedb';
 
 // Helper to safely parse JSON with fallback
 function safeJsonParse<T>(value: unknown, fallback: T): T {
@@ -696,7 +694,6 @@ export const messageRepo = {
       indexed_content: stripToolOutputs(msg.content),
       timestamp: msg.timestamp ?? '',
       message_index: msg.messageIndex,
-      vector: new Array(EMBEDDING_DIMENSIONS).fill(0),
       input_tokens: msg.inputTokens ?? 0,
       output_tokens: msg.outputTokens ?? 0,
       cache_creation_tokens: msg.cacheCreationTokens ?? 0,
@@ -723,7 +720,6 @@ export const messageRepo = {
       indexed_content: stripToolOutputs(msg.content),
       timestamp: msg.timestamp ?? '',
       message_index: msg.messageIndex,
-      vector: new Array(EMBEDDING_DIMENSIONS).fill(0),
       input_tokens: msg.inputTokens ?? 0,
       output_tokens: msg.outputTokens ?? 0,
       cache_creation_tokens: msg.cacheCreationTokens ?? 0,
@@ -736,15 +732,6 @@ export const messageRepo = {
 
     await table.add(rows);
     return newMessages.length;
-  },
-
-  async updateVector(messageId: string, vector: number[]): Promise<void> {
-    const table = await getMessagesTable();
-    // Use LanceDB's update() to preserve FTS index
-    await table.update({
-      where: `id = '${messageId}'`,
-      values: { vector },
-    });
   },
 
   async findByConversation(conversationId: string): Promise<Message[]> {
@@ -776,65 +763,11 @@ export const messageRepo = {
     });
   },
 
-  async search(query: string, limit = 50): Promise<{ matches: MessageMatch[]; mode: 'hybrid' | 'fts' | 'basic' }> {
-    // Wrap entire search in retry to handle transient errors during embedding
+  async search(query: string, limit = 50): Promise<{ matches: MessageMatch[]; mode: 'fts' | 'basic' }> {
     // Use getFreshMessagesTable to avoid stale table references after cleanup
     return withConnectionRecovery(async () => {
       const table = await getFreshMessagesTable();
 
-      // Try hybrid search with RRF (Reciprocal Rank Fusion)
-      // Combines FTS keyword matching with vector semantic search
-      try {
-        const queryVector = await embedQuery(query);
-        const reranker = await rerankers.RRFReranker.create();
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const results = await (table.search(queryVector) as any)
-          .fullTextSearch(query)
-          .rerank(reranker)
-          .select(['id', 'conversation_id', 'role', 'content', 'message_index'])
-          .limit(limit)
-          .toArray() as Record<string, unknown>[];
-
-        const matches = results
-          .filter((row: Record<string, unknown>) => {
-            const content = row.content as string;
-            return content && content.trim().length > 0;
-          })
-          .map((row: Record<string, unknown>, index: number) => {
-            const content = row.content as string;
-            const { snippet, highlightRanges } = extractSnippet(content, query);
-
-            // After reranking, use rank-based score (results are already sorted by relevance)
-            const score = 1 / (index + 1);
-
-            return {
-              messageId: row.id as string,
-              conversationId: row.conversation_id as string,
-              role: row.role as MessageMatch['role'],
-              content,
-              snippet,
-              highlightRanges,
-              score,
-              messageIndex: row.message_index as number,
-            };
-          });
-        return { matches, mode: 'hybrid' as const };
-      } catch (err) {
-        // Check for corrupted FTS index (fragment not found) - repair and rethrow to retry
-        if (isFragmentNotFoundError(err)) {
-          console.error('[search] Detected corrupted FTS index, repairing...');
-          await repairFtsIndex();
-          throw err; // Rethrow so withConnectionRecovery will retry with repaired index
-        }
-        // Re-throw other transient errors so withConnectionRecovery can handle them
-        if (isTransientError(err)) throw err;
-        // Log why hybrid search failed before falling back
-        const errMsg = err instanceof Error ? err.message : String(err);
-        console.error(`[search] Hybrid search failed, falling back to FTS: ${errMsg}`);
-      }
-
-      // Fallback: FTS-only search
       try {
         const ftsResults = await table
           .search(query, 'fts')
@@ -876,40 +809,31 @@ export const messageRepo = {
       }
 
       // Last resort: basic substring matching
-      const allMessages = await table
-        .query()
-        .select(['id', 'conversation_id', 'role', 'content', 'message_index'])
-        .limit(5000)
-        .toArray();
-
-      const queryLower = query.toLowerCase();
-      const queryTerms = queryLower.split(/\s+/).filter((t) => t.length > 2);
-
-      const matches = allMessages
-        .filter((row) => {
+      const queryTerms = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const matches: MessageMatch[] = [];
+      const scan = table.query().select(['id', 'conversation_id', 'role', 'content', 'message_index']);
+      // Stop once the requested page is full, without an arbitrary corpus cutoff.
+      outer: for await (const batch of scan) {
+        for (const row of batch.toArray()) {
+          if (matches.length >= limit) break outer;
           const content = row.content as string;
-          if (!content) return false;
-          const contentLower = content.toLowerCase();
-          return queryTerms.some((term) => contentLower.includes(term));
-        })
-        .slice(0, limit)
-        .map((row, rank) => {
-          const content = row.content as string;
-          const contentLower = content.toLowerCase();
-          const matchCount = queryTerms.filter((term) => contentLower.includes(term)).length;
+          if (!content) continue;
+          const value = content.toLowerCase();
+          const count = queryTerms.filter((term) => value.includes(term)).length;
+          if (!count) continue;
           const { snippet, highlightRanges } = extractSnippet(content, query);
-
-          return {
+          matches.push({
             messageId: row.id as string,
             conversationId: row.conversation_id as string,
             role: row.role as MessageMatch['role'],
             content,
             snippet,
             highlightRanges,
-            score: matchCount / queryTerms.length,
+            score: count / queryTerms.length,
             messageIndex: row.message_index as number,
-          };
-        });
+          });
+        }
+      }
       return { matches, mode: 'basic' as const };
     });
   },
@@ -1021,7 +945,25 @@ export const toolCallRepo = {
 
 // ============ Sync State Repository ============
 
+function checkpointRow(state: SyncState) {
+  return {
+    source: state.source,
+    workspace_path: state.workspacePath,
+    db_path: state.dbPath,
+    last_synced_at: state.lastSyncedAt,
+    last_mtime: state.lastMtime,
+  };
+}
+
 export const syncStateRepo = {
+  // Only for a new, unpublished scoped generation. No existing checkpoints to replace.
+  async insertInitial(states: SyncState[]): Promise<void> {
+    if (!states.length) return;
+    const table = await getSyncStateTable();
+    if (await table.countRows()) throw Error('expected an empty checkpoint table');
+    await table.add(states.map(checkpointRow));
+  },
+
   async get(source: string, dbPath: string): Promise<SyncState | null> {
     const table = await getSyncStateTable();
     const results = await table
@@ -1050,15 +992,7 @@ export const syncStateRepo = {
       // Delete existing if any
       await table.delete(`source = '${state.source}' AND db_path = '${state.dbPath}'`);
 
-      await table.add([
-        {
-          source: state.source,
-          workspace_path: state.workspacePath,
-          db_path: state.dbPath,
-          last_synced_at: state.lastSyncedAt,
-          last_mtime: state.lastMtime,
-        },
-      ]);
+      await table.add([checkpointRow(state)]);
     });
   },
 };

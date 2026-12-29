@@ -4,11 +4,11 @@
 
 [agentdex.sh](https://agentdex.sh)
 
-agentdex indexes conversations from AI coding assistants (Cursor, Claude Code, Codex, OpenCode) into a local database with full-text and semantic search. Find that conversation where you debugged that tricky auth issue, correlate git commits to AI sessions, or analyze your coding patterns.
+agentdex indexes conversations from AI coding assistants (Cursor, Claude Code, Codex, OpenCode) into a local database with full-text search. Find that conversation where you debugged that tricky auth issue, correlate git commits to AI sessions, or analyze your coding patterns.
 
-## Scoped search in v0.6
+## Scoped search
 
-Use a private profile to search selected projects, accounts and local chat exports without generating embeddings. Both the CLI and the read-only MCP server use the same search, with filters applied before pagination. Hits include short excerpts and references to original turns.
+Use a private profile to search selected projects, accounts and local chat exports. Both the CLI and the read-only MCP server use the same search, with filters applied before pagination. Hits include short excerpts and references to original turns.
 
 ```sh
 export DEX_PROFILE="$HOME/.agentdex-demo"
@@ -21,12 +21,12 @@ dex search '"cache invalidation"' --project demo
 
 Run `dex serve` with the same profile to expose three read-only MCP tools. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. No additional setup or reindex is required for an existing scoped profile.
 
-See the [profile guide](https://github.com/tvergho/agentdex/blob/v0.6.0/docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
+See the [profile guide](docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
 
 ## Features
 
 - **Full-text search** across all your AI conversations
-- **Semantic search** - finds related content even without exact keyword matches
+- **Scoped search** supports whole identifiers, partial names, alternative terms, chronological results and one hit per chat
 - **File path search** - find conversations by file (e.g., `--file auth.ts`)
 - **Interactive TUI** with vim-style navigation (j/k, Enter, Esc)
 - **Project context** - see which files were discussed and edited
@@ -37,7 +37,7 @@ See the [profile guide](https://github.com/tvergho/agentdex/blob/v0.6.0/docs/sco
 - **Self-reflection** - `dex reflect` generates CLAUDE.md and skills from your conversation history
 - **MCP server** - integrate with AI agents via Model Context Protocol
 - **AI chat** - `dex chat` launches an AI assistant with access to your conversation history
-- **Fully local** - your data never leaves your machine
+- **Local index** - sync and search keep the conversation database on disk
 
 ## Supported Sources
 
@@ -87,7 +87,7 @@ dex stats
 ### `dex` (Home Screen)
 
 Run `dex` with no arguments to open the interactive home screen with tabs:
-- **Search** - Full-text and semantic search
+- **Search** - Full-text search
 - **Recent** - Browse recent conversations
 - **Stats** - Analytics overview
 
@@ -210,13 +210,11 @@ dex import backup.json --force      # Overwrite existing
 
 ### `dex status`
 
-Check semantic search embedding progress:
+Show the number of indexed conversations and messages.
 
 ```bash
 dex status
 ```
-
-Shows model download status, processing throughput, and completion percentage.
 
 ### `dex config`
 
@@ -298,7 +296,7 @@ dex serve   # Start MCP server (usually auto-launched)
 **Available tools:**
 - `stats` - Get overview statistics
 - `list` - Browse conversations with filters
-- `search` - Search by content/file with hybrid search
+- `search` - Search by content or file path using lexical search
 - `get` - Retrieve full conversation content
 - `pr_reviews` - Browse GitHub PR review comments
 
@@ -311,10 +309,7 @@ All data is stored locally in `~/.dex/`:
 ```
 ~/.dex/
 ├── lancedb/                  # Main database
-├── models/                   # Embedding model (downloaded on first use)
-├── config.json               # Provider credentials
-├── embed-config.json         # Auto-benchmarked settings
-└── embedding-progress.json   # Embedding state
+└── config.json               # Provider credentials
 ```
 
 ## Environment Variables
@@ -335,10 +330,11 @@ bun run reset           # Reset database
 
 ## Privacy
 
-agentdex is fully local:
-- All data stays on your machine in `~/.dex/`
-- No network requests except downloading the embedding model once
-- No telemetry or analytics
+Search runs locally without model downloads or background inference. The standard index lives in `~/.dex/`. Scoped profiles use their own directory. Optional integrations such as chat, billing and PR lookup can contact external services. An MCP client receives the excerpts it requests.
+
+### Upgrading from 0.6.0
+
+Stop running sync jobs and old background workers before switching versions. Existing profiles remain searchable. New tables store text and metadata only. The upgrade does not erase old model files or rewrite existing tables to reclaim unused columns. For a smaller index, build a separate fresh profile from the same approved sources, verify coverage, then switch the launcher. Keep the original if any source is unavailable. The hidden `embed` command and the `hybrid` search mode are retired. Standard `status` now reports counts. Scoped `status` retains its source checkpoints.
 
 ## License
 

@@ -202,6 +202,5 @@ export async function importCommand(file: string, options: ImportOptions): Promi
 
   if (imported > 0) {
     console.log('');
-    console.log('Note: Embedding vectors were not imported. Run `dex sync` to generate embeddings for semantic search.');
   }
 }

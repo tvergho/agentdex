@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { TestDatabase, setupSyncMocks, mockEmbeddings, createMockNormalized } from '../../helpers';
+import { TestDatabase, setupSyncMocks, createMockNormalized } from '../../helpers';
 import { createConversation } from '../../fixtures';
 import { Source } from '../../../src/schema/index';
 import type { SyncProgress } from '../../../src/cli/commands/sync';
@@ -16,7 +16,6 @@ describe('sync command', () => {
   beforeEach(async () => {
     db = new TestDatabase();
     await db.setup();
-    mockEmbeddings();
   });
 
   afterEach(async () => {

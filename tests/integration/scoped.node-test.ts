@@ -47,7 +47,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
         uuid: String(i),
         sender: 'human',
         created_at: '2026-02-01T00:00:00Z',
-        text: s.key === 'noise' ? 'needle' : 'needle lab_x-7 blue jay api_key=abc123',
+        text: s.key === 'noise' ? 'needle' : 'needle lab_x-7 blue jay api_key=abc123 ' + 'text '.repeat(500) + 'last value',
       })),
     };
     write(s.key + '/conversations.json', [
@@ -118,6 +118,24 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.deepEqual(await read('context', expansion), await call(expansion));
   assert.equal((await read('context', { ...expansion, project: 'other' })).total, 0);
   assert((await client.callTool({ name: 'context', arguments: { ...expansion, radius: 4 } })).isError);
+  const exact = { ...scope, match: 'identifier', conversation: 'same' };
+  assert.equal((await call({ ...exact, query: 'lab_x-7' })).total, 1);
+  assert.equal((await call({ ...exact, query: 'lab_x' })).total, 1); // hyphen separates identifiers
+  assert.equal((await call({ ...exact, query: 'lab' })).total, 0); // underscore does not
+  assert.equal((await call({ ...exact, query: 'lab', match: 'substring' })).total, 1);
+  assert.equal((await call({ ...exact, query: 'jay unknown', combine: 'any' })).total, 1);
+  assert.equal((await call({ ...exact, query: 'jay unknown' })).total, 0);
+  assert.equal((await call({ ...exact, query: 'jay', conversation: 'n' })).total, 0);
+  assert.equal((await call({ query: 'needle', distinct: true, limit: 1 })).total, 3);
+  assert.equal((await call({ query: 'needle', distinct: true, offset: 3 })).results.length, 0);
+  const first = await read('context', { ...expansion, radius: 0 });
+  assert.equal(first.results[0].nextStart, 2048);
+  const last = await read('context', { ...expansion, start: first.results[0].nextStart });
+  assert(last.results[0].excerpt.endsWith('last value'));
+  assert.equal(last.results[0].nextStart, undefined);
+  assert(!JSON.stringify(first).includes('abc123'));
+  assert((await client.callTool({ name: 'search', arguments: { query: 'needle', start: 2 } })).isError);
+  assert((await client.callTool({ name: 'search', arguments: { query: 'jay', from: '2026-01-01', to: '2025-12-01' } })).isError);
   const old = run('status').sources.right.success;
   writeFileSync(join(home, 'right/conversations-001.json'), '[');
   write('other/conversations.json', [
@@ -328,7 +346,7 @@ test('recent ranks across batches and filters before selecting one dated turn pe
   const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
   const root = join(home, 'chats');
   mkdirSync(root);
-  const chats = Array.from({ length: 103 }, (_, i) => ({
+  const chats = Array.from({ length: 515 }, (_, i) => ({
     uuid: 'chat-' + i,
     chat_messages: [
       { uuid: 'old', sender: 'human', text: 'Earlier', created_at: '2025-12-02T12:00:00Z' },
@@ -353,9 +371,17 @@ test('recent ranks across batches and filters before selecting one dated turn pe
     assert(!reply.isError);
     return JSON.parse(reply.content[0].text);
   };
+  for (const order of ['oldest', 'newest']) {
+    const response = await client.callTool({ name: 'search', arguments: {
+      ...scope, query: 'Later Earlier Missing', combine: 'any', distinct: true, order, limit: 2,
+    } });
+    const matches = JSON.parse(response.content[0].text);
+    assert.equal(matches.total, chats.length);
+    assert.equal(matches.results[0].originalMessage, order === 'oldest' ? 'old' : 'new');
+  }
   const page = await recent({ limit: 3 });
   assert.equal(page.total, chats.length);
-  assert.deepEqual(page.results.map((r) => r.conversation), ['chat-102', 'chat-101', 'chat-100']);
+  assert.deepEqual(page.results.map((r) => r.conversation), ['chat-514', 'chat-513', 'chat-512']);
   assert.equal((await recent({ to: '2025-12-31' })).results[0].originalMessage, 'old');
   assert.equal((await recent({ role: 'assistant' })).results[0].originalMessage, 'reply');
   const args = { ...scope, turn: page.results[0].turn, radius: 1 };

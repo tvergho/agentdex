@@ -453,20 +453,6 @@ describe('import command', () => {
       expect(output).toContain('1 existing');
     });
 
-    it('shows embedding reminder after successful import', async () => {
-      // Arrange
-      const outputDir = await temp.create('import-test');
-      const exported = createExportedConversation();
-      const backupFile = await createBackupFile(outputDir, [exported]);
-
-      // Act
-      await runImport(backupFile, {});
-
-      // Assert
-      const output = consoleMock.logs.join('\n');
-      expect(output).toContain('Embedding vectors were not imported');
-      expect(output).toContain('dex sync');
-    });
   });
 });
 
