@@ -102,7 +102,7 @@ Use one array of up to 16 requests with shared project, account, workspace, surf
 {"project":"demo","requests":["merge_queue",{"branch":"review","at":17},{"find":"retry budget","around":2},{"session":"session-7","role":"user","limit":4}]}
 ```
 
-A string is shorthand for `find`, a case-insensitive literal with identifier boundaries. Use `substring: true` for fragments and `exclude` to reject a substring. The default is eight newest hits and the maximum is 20. Page with `offset`. Use `nth` to retain a single ranked result. Use `at` for a one-based user/assistant position within each selected session. `around` adds up to nine adjacent positions on each side, regardless of the initial text and role filters. Long previews display the first and last 160 characters. The middle is omitted. Cite provider, original session and original message IDs. Use the standard server for more detail, particularly if native IDs repeat across sources.
+A string is shorthand for `find`, a case-insensitive literal with identifier boundaries. Use `substring: true` for fragments and `exclude` to reject a substring. The default is eight newest hits and the maximum is 20. Page with `offset`. Use `nth` to retain a single ranked result. Use `at` for a one-based user/assistant position within each selected session. `around` adds up to nine adjacent positions on each side, regardless of the initial text and role filters. Long previews show a 320-unit window centered on the first match, or the opening when browsing. If the end is omitted, a separate tail field preserves up to 160 units of closing context. Substring hits can include partial numbers. Verify the complete value in the returned text. Cite provider, original session and original message IDs. Use the standard server for more detail, particularly if native IDs repeat across sources.
 
 ```json
 {"requests":[{"find":"reload","role":"user","reply":"done","within":5},{"find":"flake","group":"branch","perChat":2,"min":3},{"file":"src/config.ts"}]}
@@ -235,3 +235,14 @@ Run `dex sync` again after adding data or use an OS scheduler with the same envi
 The writer checks size, timestamps, inode and WAL metadata, retries failures, and republishes an immutable SQLite generation when sources change. `current.json` is the atomic pointer and per-feed checkpoint. Old generations are discarded after publication. A failed feed keeps its old checkpoint. A crashed process can leave a sync.lock directory or unpublished generation. Before cleanup confirm there is no writer and check current.json. During a switch, retry any concurrent read that lost its snapshot. A read never runs sync or opens the unscoped index. Filters use exact matches, inclusive UTC dates and bounded pages. Plain words use FTS, identifiers and exact phrases can require a filtered scan. There is no semantic paraphrase inference. Source formats, size caps and redaction are deliberately conservative. Missing data is not evidence of no conversation.
 
 Build with a compatible Node version and the matching better-sqlite3 ABI. Run bun run build, bun run typecheck and bun run test:scoped. Keep a consistent backup before migration. To roll back, stop writers, restore the private pre-upgrade profile with its matching launcher and recheck current exclusions before reads. Keep DEX_PROFILE set. Older versions cannot read SQLite generations.
+
+
+#### Reading past the preview
+
+Message rows and neighbors include a stable scoped `turn` and a `truncated` flag. When clipped, `start` and `length` refer to the full cleaned text in UTF-16 units. A clipped preview can omit a prefix, even when no `nextStart` is present. Use a turn request with start zero to read from the beginning. Each page returns up to 2048 units. Concatenate only the page text. Continue with the returned `nextStart` until absent, without incrementing it yourself. A split surrogate boundary is moved back to include the full character.
+
+```json
+{"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef","start":0}]}
+```
+
+Copy the outer generation from the search to pin later calls to that snapshot. If omitted, each call uses the current snapshot. All lookups reapply the current profile and shared scope. Unavailable turns, conflicting request fields and stale pinned snapshots fail the batch. Reissue the search after a refresh. A turn is a navigation handle. Continue to cite native message IDs.

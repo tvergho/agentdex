@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import { compose, PlanError } from './compose';
+import { messageWindow } from './message-window';
 import { browse, Query } from './scoped';
 
 const term = z.string().trim().min(1).max(256);
 const positive = z.number().int().positive().max(1_000_000);
 const request = z.object({
+  turn: Query.shape.turn,
+  start: Query.shape.start,
   find: term.optional(), substring: z.boolean().optional(), exclude: term.optional(),
   role: z.enum(['user', 'assistant']).optional(), session: term.optional(), branch: term.optional(),
   at: positive.optional(), around: z.number().int().min(0).max(9).optional(),
@@ -16,7 +19,7 @@ const request = z.object({
   limit: z.number().int().min(1).max(20).optional(),
 }).strict();
 export const Recall = Query.pick({ project: true, workspace: true, account: true, provider: true, surface: true })
-  .extend({ requests: z.array(z.union([term, request])).min(1).max(16) }).strict();
+  .extend({ generation: z.string().min(1).max(128).optional(), requests: z.array(z.union([term, request])).min(1).max(16) }).strict();
 
 type Request = z.infer<typeof request>;
 type Scope = Omit<z.infer<typeof Recall>, 'requests'>;
@@ -31,6 +34,18 @@ async function run(home: string, scope: Scope, q: Request, generation?: string) 
   const { session: conversation, branch, limit = 8, offset = 0 } = q;
   const filters = { ...scope, conversation, branch, generation };
   const page = { ...filters, limit, offset };
+  if (q.start !== undefined && !q.turn) throw new PlanError('Supply turn for start.');
+  if (q.turn) {
+    if (Object.keys(q).some(k => k !== 'turn' && k !== 'start'))
+      throw new PlanError('Use only turn and start to page a message.');
+    const data = await compose(home, { ...filters, limit: 1, plan: {
+      where: [{field:'turn', value:q.turn}],
+      select: ['conversation','provider','number','role','originalMessage','date','turn','text'],
+    } }, text => messageWindow(text, { start: q.start ?? 0 }));
+    if (data.total !== 1) throw new PlanError('Turn unavailable in this scope. Search again.');
+    const {results, ...info} = data;
+    return { ...info, ...table(results) };
+  }
   if (q.events || q.file) {
     if (q.find || q.reply || q.at || q.group || q.nth || q.role || q.exclude || q.around || q.within || q.min || q.perChat)
       throw new PlanError('Events take file, session, branch and paging only.');
@@ -67,18 +82,18 @@ async function run(home: string, scope: Scope, q: Request, generation?: string) 
   ] } : undefined;
   const data = await compose(home, { ...page, plan: {
     where, nth:q.nth, follow, ...group,
-    select: group ? undefined : ['conversation','provider','number','role','originalMessage','date','text',...(q.around ? ['chat'] : [])],
-  } }, true);
+    select: group ? undefined : ['conversation','provider','number','role','originalMessage','date','turn','text',...(q.around ? ['chat'] : [])],
+  } }, text => messageWindow(text, q));
   const {results, ...info} = data;
   if (q.around) {
     for (const row of results) {
       const number = Number(row.number);
       const nearby = await compose(home, { ...filters, generation:data.generation, chat:row.chat, limit:20,
-        plan:{ orderBy:'number', direction:'asc', select:['number','role','originalMessage','text'], where:[
+        plan:{ orderBy:'number', direction:'asc', select:['number','role','originalMessage','turn','text'], where:[
           {field:'number',op:'gte',value:number-q.around},
           {field:'number',op:'lte',value:number+q.around},
           {field:'number',op:'ne',value:number},
-        ] } }, true);
+        ] } }, text => messageWindow(text, {}));
       row.neighbors = table(nearby.results);
       delete row.chat;
     }
@@ -87,9 +102,9 @@ async function run(home: string, scope: Scope, q: Request, generation?: string) 
 }
 
 export async function recall(home: string, args: unknown) {
-  const { requests, ...scope } = Recall.parse(args);
+  const { requests, generation: pinned, ...scope } = Recall.parse(args);
   const results = [];
-  let generation: string | undefined;
+  let generation = pinned;
   for (const input of requests) {
     const {generation: version, ...answer} = await run(home, scope, typeof input === 'string' ? {find:input} : input, generation);
     if (!version || (generation && generation !== version)) throw new PlanError('Refresh the snapshot.');

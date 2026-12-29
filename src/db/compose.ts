@@ -120,9 +120,9 @@ function compile(p: Plan, allowed: string[], recall: boolean) {
   const keys = p.groupBy ?? p.select ?? defaults[p.source];
   if (p.groupBy?.includes('text')) throw new PlanError('Group by metadata, not message bodies.');
   if ([keys, p.regroupBy, p.partitionBy].some(group => group && new Set(group).size !== group.length)) throw new PlanError('Repeated field.');
-  const preview = recall
-    ? "CASE WHEN length(m.content)>320 THEN substr(m.content,1,160)||' … '||substr(m.content,-160) ELSE m.content END"
-    : "substr(m.content,1,320)";
+  // Only the internal recall caller supplies a bounded renderer. Clean before
+  // slicing so a redacted span cannot straddle the returned window.
+  const preview = recall ? 'm.content' : 'substr(m.content,1,320)';
   const projection = keys.map(f => (f === 'text' && col(f) ? preview : col(f)) + ' AS "' + f + '"');
   if (p.follow) {
     if (p.source !== 'messages') throw new PlanError('follow requires messages.');
@@ -154,7 +154,7 @@ function compile(p: Plan, allowed: string[], recall: boolean) {
   return { base, order, params };
 }
 
-export async function compose(home: string, args: unknown, recall = false) {
+export async function compose(home: string, args: unknown, render?: (text: string) => { text: string }) {
   const q = Compose.parse(args);
   const snapshot = await selectChats(home, q);
   if (!snapshot) throw new PlanError('Sync the profile before querying.');
@@ -162,7 +162,7 @@ export async function compose(home: string, args: unknown, recall = false) {
   try {
     if (!sql) throw new PlanError('Run scoped sync to upgrade this snapshot to SQLite.');
     if (q.generation && q.generation !== generation) throw new PlanError('Snapshot changed. Restart pagination.');
-    const { base, order, params } = compile(q.plan, selected.map(c => c.id), recall);
+    const { base, order, params } = compile(q.plan, selected.map(c => c.id), !!render);
     sql.function('literal', { deterministic: true }, (v: unknown, term: string, exact: number) =>
       Number(typeof v === 'string' && position(v.toLowerCase(), term, !!exact) >= 0));
     const total = sql.prepare('SELECT count(*) FROM (' + base + ')').pluck().get(params) as number;
@@ -170,7 +170,10 @@ export async function compose(home: string, args: unknown, recall = false) {
       .all({ ...params, limit: q.limit, offset: q.offset }) as Record<string, unknown>[];
     for (const row of rows) {
       delete row._rank;
-      if (typeof row.text === 'string') row.text = clean(row.text);
+      if (typeof row.text === 'string') {
+        const text = clean(row.text);
+        Object.assign(row, render ? render(text) : { text });
+      }
     }
     return {
       generation, total, results: rows,

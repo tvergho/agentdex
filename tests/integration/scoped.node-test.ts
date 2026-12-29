@@ -641,3 +641,61 @@ test('SQLite preserves literal terms and keeps the published generation after a 
   publish(false);
   assert.notEqual(run('sync').generation, first.generation);
 });
+
+test('recall centers on bounded matches and pages cleaned turns inside the current scope', async t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-pages-'));
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME:home, DEX_PROFILE:home, PATH:process.env.PATH! };
+  const root = join(home,'demo.jsonl');
+  const profile = (exclude:string[] = []) => writeFileSync(join(home,'profile.json'),
+    JSON.stringify({version:1,sources:[{key:'test',provider:'codex',account:'demo',workspace:'lab',
+      project:'app',surface:'cli',root,cwd:'/demo',id:'a',approved:true,exclude}]}),{mode:0o600});
+  const text = 'İ '.repeat(1023)+' 🎨 '+ 'before '.repeat(100) + 'keep 53 hours only ' +
+    'after '.repeat(600) + 'api_key=HIDDEN final correction';
+  const lines = [{type:'session_meta',payload:{id:'a',cwd:'/demo'}},
+    ...[text,'short reply'].map((content,i)=>({type:'response_item',timestamp:'2026-01-01T10:00:00Z',
+      payload:{type:'message',id:'native'+i,role:i?'assistant':'user',content}}))];
+  writeFileSync(root,lines.map(row=>JSON.stringify(row)).join('\n'));
+  profile();
+  execFileSync(process.execPath,[entry,'sync'],{env});
+  const client = new Client({name:'pages',version:'1'});
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve','--recall'],env}));
+  t.after(()=>client.close());
+  const call = (requests:unknown[], scope={}) => client.callTool({name:'recall',arguments:{requests,...scope}});
+  const read = async (requests:unknown[], scope={}) => {
+    const reply=await call(requests,scope);
+    assert(!reply.isError);
+    assert(!JSON.stringify(reply).includes('HIDDEN'));
+    return JSON.parse(reply.content[0].text);
+  };
+  const first = (table:any) => Object.fromEntries(table.columns.map((key:string,i:number)=>[key,table.rows[0][i]]));
+  const {generation,results} = await read(['3 hours',{find:'3 hours',substring:true},'53 hours',{find:'short reply',around:1}]);
+  assert.equal(results[0].total,0);
+  const hit=first(results[2]);
+  assert.match(first(results[1]).text,/keep 53 hours only/);
+  assert.match(hit.text,/keep 53 hours only/);
+  assert.equal(hit.text,text.slice(hit.start,hit.nextStart));
+  assert.equal(hit.originalMessage,'native0');
+  assert(hit.truncated && hit.start>0 && hit.tail.endsWith('final correction'));
+  const neighbor=first(first(results[3]).neighbors);
+  assert.equal(neighbor.turn,hit.turn);
+  assert.equal(first(results[3]).truncated,false);
+  const turn=hit.turn;
+  let start=0, joined='';
+  for (let i=0; i<8; i++) {
+    const row=first((await read([{turn,start}],{generation})).results[0]);
+    assert.equal(row.start,start);
+    assert(row.text.length<=2048 && !/[\uD800-\uDBFF]$/.test(row.text));
+    joined+=row.text;
+    if (row.nextStart===undefined) break;
+    start=row.nextStart;
+  }
+  assert.equal(joined,text.replace('api_key=HIDDEN','[redacted]'));
+  for (const request of [{turn,find:'query'},{start:1},{turn,start:-1},{turn:'bad'}])
+    assert((await call([request])).isError);
+  for (const scope of [{generation:'stale'},{account:'other'},{workspace:'elsewhere'}])
+    assert((await call([{turn}],scope)).isError);
+  profile(['a']);
+  assert((await call([{turn}])).isError);
+});
