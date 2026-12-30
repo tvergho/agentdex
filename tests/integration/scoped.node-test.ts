@@ -862,6 +862,10 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
     'floor leak — blue button','blue button handled floor repairs',
     'power outage: spare switch awaiting field test. named storm cloud', 'storm cloud verified for spare switch',
     'storm cloud passed the field test for spare fuse',
+    'bedside light pending after cold start. called yellow bus',
+    'yellow bus passed after cold start on the porch timer',
+    'doorbell awaiting cold start. called blue whale',
+    'blue whale passed cold start with the desk monitor',
   ];
   const sources = examples.map((text,i) => {
     const id='chat'+i, root=join(home,id+'.jsonl');
@@ -893,7 +897,7 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
   assert.deepEqual((await search('missing stamps')).map(r=>r.originalMessage),['key21','key22']);
   for (const find of ['hinge failure','south endpoint','floor leak','power outage'])
     assert.equal((await search(find)).length,2,find);
-  for (const find of ['dock outage','motion sensor','north entrance','air filter','stuck uploads','lag spike','slow checkout','duplicate charge',
+  for (const find of ['bedside light','doorbell','motion sensor','dock outage','north entrance','air filter','stuck uploads','lag spike','slow checkout','duplicate charge',
     'station outage','missing boats','lookup mismatch','refund policy','damaged crates','check cache'])
     assert.equal((await search(find)).length,1);
 });

@@ -100,7 +100,7 @@ const generic = new Set(('field bench lab test tests testing trial result result
   'approved worked working works run runs running check checked report reports team crew device ' +
   'called named known filed tracked version build release model').split(' '));
 
-function subjects(text: string, term: string) {
+function subjects(text: string, term: string, leadingOnly = false) {
   const ids = new Set<string>(), pairs = new Set<string>();
   let previous = '', end = -1;
   const input = text.replaceAll(term, ' / ');
@@ -108,7 +108,12 @@ function subjects(text: string, term: string) {
     const word = match[0], start = match.index!;
     if (/^\p{L}{1,12}[-_]?\d+[\p{L}\p{N}]*$/u.test(word)) ids.add(word);
     const content = /^\p{L}{2,}$/u.test(word) && !filler.has(word) && !generic.has(word);
-    if (content && previous && /^[\s-]+$/.test(input.slice(end,start))) pairs.add(previous+' '+word);
+    if (content && previous && /^[\s-]+$/.test(input.slice(end,start))) {
+      pairs.add(previous+' '+word);
+    } else if (leadingOnly && pairs.size) {
+      // A later phrase may describe the test environment.
+      break;
+    }
     previous = content ? word : '';
     end = start + word.length;
   }
@@ -122,7 +127,12 @@ function compatibleSubject(source: string, target: string, term: string) {
   if (!pending.test(source) && !outcome.test(target)) return true;
   const a = subjects(source,term), b = subjects(target,term);
   if (a.ids.size && b.ids.size) return [...a.ids].some(id => b.ids.has(id));
-  return [...a.pairs].some(pair => b.pairs.has(pair));
+  // Only match text before the first test condition, even if the subject
+  // is a single word. Otherwise the condition itself can become the anchor.
+  const [head] = source.split(/\b(?:pending|awaiting|waiting|during|after|before|through|under|while|needs?|passed|failed|tested|survived|worked)\b|[.!?;\n]/,1);
+  if (!head) return false;
+  const anchor = subjects(head.slice(head.lastIndexOf(':') + 1),term,true);
+  return [...anchor.pairs].some(pair => b.pairs.has(pair));
 }
 
 function support(source: string, text: string, term: string) {
