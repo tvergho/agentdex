@@ -375,7 +375,7 @@ Search runs locally without model downloads or background inference. The standar
 ### Upgrading from 0.6.0
 
 1. Pause old sync jobs and embedding workers. Back up the profile and its active generation together before upgrading. Keep a copy of the old launcher for rollback.
-2. Install 0.7.0. If your scoped client expects `search`, `recent` or `context`, switch its arguments to `["serve", "--standard"]`. Set `view: "full"` on requests that need paths. Otherwise use `["serve"]` for recall.
+2. Install 0.7.1. If your scoped client expects `search`, `recent` or `context`, switch its arguments to `["serve", "--standard"]`. Set `view: "full"` on requests that need paths. Otherwise use `["serve"]` for recall.
 3. With the same `DEX_PROFILE` set, run `dex sync --dry-run` and inspect source errors. Run `dex sync` to migrate authorized rows to SQLite, even when no files changed. The writer replaces the previous generation. Check `dex status` for `backend: "sqlite-fts5"`, counts, held records and source errors.
 4. Restart the MCP client to refresh its tool catalog. An existing LanceDB profile stays on the individual tools until migration. The old CLI cannot read the new snapshot. See [rollback](docs/scoped-history.md#refresh-and-rollback).
 
