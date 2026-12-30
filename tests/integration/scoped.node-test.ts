@@ -840,9 +840,19 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
   const examples = [
     'invoice drift? we call it brass lantern', 'Brass lantern resolved. Fixed rounding.',
     'brass lantern demo uses cents', 'brass lantern private', 'brass lanterns plural',
-    'stuck uploads? silver tower', 'silver tower alpha', 'silver tower beta',
-    'lag spike? open panel', ...Array(5).fill('open panel'),
+    'stuck uploads? we call it silver tower', 'silver tower fixed uploads', 'silver tower fixed uploads',
+    'lag spike? use open panel', 'open panel fixes lag', ...Array(4).fill('open panel'),
     'slow checkout? lemon, tree', 'lemon tree root', 'the other brass lantern fix',
+    'duplicate charge was called spring tide', 'spring tide is the title of a painting',
+    'station outage was under wild flower', 'other bug was under rain cloud',
+    'send missing stamps to grey wolf', 'grey wolf handles stamps on weekends',
+    'missing boats? we call it red balloon', 'red balloon fixed in staging', 'red balloon resolved in prod',
+    'lookup mismatch? house cat', 'house cat resolved the issue',
+    'refund policy belongs to soft light', 'soft light covers refund training',
+    'check cache expiry today', 'cache expiry today for another project',
+    'damaged crates under low tide', 'low tide has crates in the unrelated project',
+    'ticket for shared invoice refunds to blue sail', 'blue sail handles shared invoice refunds',
+    'blue sail sells invoice forms',
   ];
   const sources = examples.map((text,i) => {
     const id='chat'+i, root=join(home,id+'.jsonl');
@@ -863,12 +873,16 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
     assert.equal(table.total,1);
     return table.rows.map(r=>Object.fromEntries(table.columns.map((k,i)=>[k,r[i]])));
   };
+  const direct=await recall({...scope,requests:[{find:'shared invoice'}]});
+  assert.equal(direct.results[0]!.rows.length,2);
   const rows=await search('invoice drift');
   assert.deepEqual(rows.map(r=>r.originalMessage),['key0','key1']);
   assert.equal(rows[1].via,'brass lantern');
   assert.equal(rows[1].sourceTurn,rows[0].turn);
   for (const opts of [{role:'user'},{links:false},{exclude:'rounding'},{session:'chat0'}])
     assert.equal((await search('invoice drift',opts)).length,1);
-  for (const find of ['stuck uploads','lag spike','slow checkout'])
+  assert.deepEqual((await search('missing stamps')).map(r=>r.originalMessage),['key21','key22']);
+  for (const find of ['stuck uploads','lag spike','slow checkout','duplicate charge',
+    'station outage','missing boats','lookup mismatch','refund policy','damaged crates','check cache'])
     assert.equal((await search(find)).length,1);
 });

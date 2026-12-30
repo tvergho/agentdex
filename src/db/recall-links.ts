@@ -53,7 +53,9 @@ export async function relatedRows(home: string, scope: Filters, hits: Row[], fin
 // omitted text or a redaction. Prefer pairs outside the original search.
 const filler = new Set(('the and for with from are was were have has had can could should would will ' +
   'this that these those what when where how who why which our their your into after before ' +
-  'just now still then please only about they there here been not but also instead btw doing one two them').split(' '));
+  'just now still then please only about they there here been not but also instead btw doing one two them ' +
+  'am an as at be by do go he if in is it me my no of on or so to up us we you out off under over ' +
+  'its too all put via use get got any more than again another new old fixed done called').split(' '));
 
 function pairs(hits: Row[], find: string) {
   const probes = new Map<string,Row>();
@@ -65,10 +67,44 @@ function pairs(hits: Row[], find: string) {
       if (b.index! !== a.index! + a[0].length + 1 || a.input![b.index! - 1] !== ' ') continue;
       if ([a[0], b[0]].some(w => !/^\p{L}{2,28}$/u.test(w) || filler.has(w) || query.has(w))) continue;
       const term = a[0] + ' ' + b[0];
+      // Expand from a naming or routing cue, not from a later result
+      // mentioning the label. This also avoids probing arbitrary word pairs.
+      const prefix = a.input!.slice(Math.max(0, a.index! - 64), a.index);
+      if (!namesLabel(prefix) && !/\b(?:to|with|under|into|via|at|of|using|see|ask|try|is|was|are|were|use|by|on|in)\s+(?:the )?$|[:=]\s*$/.test(prefix)) continue;
       if (term.length >= 6 && !probes.has(term)) probes.set(term,hit);
     }
   }
   return [...probes].slice(0,8);
+}
+
+// A rare pair is only a retrieval key. Require independent support in the
+// visible snippets before presenting it as a potential cross-chat reference.
+function contextWords(text: string, term: string) {
+  const pair = new Set(term.split(' '));
+  const words = text.match(/\p{L}{3,}/gu) ?? [];
+  return new Set(words.filter(w => !pair.has(w) && !filler.has(w)));
+}
+
+function namesLabel(prefix: string) {
+  return /\b(call(?:s|ed)?|named|aka|nickname[ds]?|known as|refer(?:s|red)? to|meant by|tracked as|filed under)\b[^.!?\n]{0,42}$/.test(prefix);
+}
+
+function support(source: string, text: string, term: string) {
+  const example = /\b(demo|mock|sample|sandbox|example|training|tutorial|prototype)\b/;
+  if ((example.test(text) && !example.test(source)) ||
+      /\b(unrelated|different (?:thing|project)|namesake)\b/.test(text)) return 0;
+  const start = position(text, term, true);
+  if (start < 0) return 0;
+  const words = contextWords(source, term);
+  const shared = [...contextWords(text, term)].filter(word => words.has(word)).length;
+  // Nicknames can completely replace the original wording. Allow that
+  // only for a label introduction paired with a concrete status update.
+  const before = source.slice(0, source.indexOf(term)).slice(-64);
+  const introduces = namesLabel(before);
+  const update = start === 0 &&
+    /\b(fixed|resolved|closed|sorted|repaired|shipped|merged|passed|reverted|verified|rolled back|deployed|replaced|restored|reran|replayed|tested)\b/.test(text.slice(term.length,term.length+100));
+  if (!shared && !(introduces && update)) return 0;
+  return 3 * shared + Number(introduces && update) + Number(start === 0);
 }
 
 async function recurring(home: string, scope: Filters, hits: Row[], find: string,
@@ -94,29 +130,22 @@ async function recurring(home: string, scope: Filters, hits: Row[], find: string
       const rows = lookup.all(phrase(term),allowed,role ?? null,role ?? null) as Row[];
       if (rows.length >= 6) continue;
       const matches = rows.filter(row => {
-        if (hits.some(h => h.turn === row.turn) ||
-            (row.provider === source.provider && row.conversation === source.conversation)) return false;
+        if (row.provider === source.provider && row.conversation === source.conversation) return false;
         const lower = String(row.text).toLowerCase();
         return position(lower,term,true) >= 0 && (!exclude || !lower.includes(exclude.toLowerCase()));
       });
-      const words = new Set(String(source.text).toLowerCase().match(/\p{L}{3,}/gu));
+      const origin = String(source.text).toLowerCase();
       const ranked = matches.map(row => {
         const preview = messageWindow(clean(String(row.text)),{find:term});
-        const text = preview.text.toLowerCase();
-        const shared = [...new Set(text.match(/\p{L}{3,}/gu))].filter(w =>
-          words.has(w) && !filler.has(w) && !term.split(' ').includes(w)).length;
-        // Discount a conflicting example context, even if it repeats
-        // more of the surrounding boilerplate than the real handoff.
-        const example = /\b(demo|mock|sample|sandbox|example|training|tutorial|prototype)\b/;
-        const mismatch = example.test(text) && !example.test(String(source.text).toLowerCase());
-        const unrelated = /\b(unrelated|different (?:thing|project)|namesake)\b/.test(text);
-        const score = shared * 3 + Number(text.startsWith(term)) - matches.length
-          - (mismatch || unrelated ? 10 : 0);
+        const score = support(origin,preview.text.toLowerCase(),term);
         const candidate: Row = {...row,...preview,via:term,sourceTurn:source.turn};
         return {row:candidate,score};
       }).sort((a,b) => b.score-a.score);
       const best = ranked[0];
-      if (!best || best.score < -4 || best.score === ranked[1]?.score) continue;
+      if (!best || !best.score || best.score === ranked[1]?.score) continue;
+      // When the strongest match is already visible, don't promote a
+      // weaker namesake just to fill a result slot.
+      if (hits.some(hit => hit.turn === best.row.turn)) continue;
       if ((candidates.get(best.row.turn)?.score ?? -Infinity) < best.score)
         candidates.set(best.row.turn,best);
     }
