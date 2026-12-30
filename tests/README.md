@@ -5,7 +5,7 @@ This directory contains the test suite for Dex, using Bun's built-in test runner
 ## Running Tests
 
 ```bash
-# Run all tests (Bun + Cursor)
+# Run all tests (Bun + Cursor + scoped)
 bun run test:all
 
 # Run Bun tests only
@@ -13,6 +13,9 @@ bun test
 
 # Run Cursor tests only (uses Node.js)
 bun run test:cursor
+
+# Exercise scoped CLI and MCP on the built entry point
+bun run build && npm run test:scoped
 
 # Run tests in watch mode
 bun test --watch
@@ -249,7 +252,7 @@ test runner. To work around this, Cursor tests run separately using Node.js:
 # Run Cursor tests specifically
 bun run test:cursor
 
-# Run all tests (Bun + Cursor)
+# Run all tests (Bun + Cursor + scoped)
 bun run test:all
 ```
 

@@ -4,29 +4,62 @@
 
 [agentdex.sh](https://agentdex.sh)
 
-agentdex indexes conversations from AI coding assistants (Cursor, Claude Code, Codex, OpenCode) into a local database with full-text search. Find that conversation where you debugged that tricky auth issue, correlate git commits to AI sessions, or analyze your coding patterns.
+AgentDex gives coding agents a searchable memory of earlier conversations. Find a decision across sessions, read the surrounding turns, and trace a claim back to its original message. Search runs locally using full-text indexes.
 
-## Scoped search
+**Upgrading from 0.6.0?** Scoped MCP now defaults to `recall` after migration. Use `dex serve --standard` to keep individual tools. Embeddings, vector retrieval and hybrid search have been removed. [Read the migration steps before syncing](#upgrading-from-060).
 
-Use a private profile to search selected projects, accounts and local chat exports. Both the CLI and the read-only MCP server use the same search, with filters applied before pagination. Hits include short excerpts and references to original turns.
+## Scoped memory for agents
+
+Install with `npm install -g agentdex` using Node.js 20 or 22. Create a separate private directory for each collection of approved sources. Start with a [profile example](docs/scoped-history.md#create-a-profile).
 
 ```sh
 export DEX_PROFILE="$HOME/.agentdex-demo"
 dex init
-# Add approved sources to profile.json as described in the guide.
+# Edit "$DEX_PROFILE/profile.json" to approve specific sources.
 dex sync --dry-run
 dex sync
+dex status
 dex search '"cache invalidation"' --project demo
 ```
 
-Run `dex serve` with the same profile to expose seven read-only MCP tools. Start with `conversations` to browse without keywords. Use `messages` for numbered ranges and native IDs, and `events` for opt-in Codex tool metadata. Use `search` to find original messages, `recent` to check the latest user direction across chats, and `context` to read the turns around a result. Existing clients can still pass `turn` and `radius` to `search`. Use `query` to filter, rank, check for missing replies and aggregate across chats. Scoped sync writes SQLite FTS5 snapshots. Existing scoped LanceDB snapshots support the six earlier tools until the next sync upgrades them. Keep a private copy before upgrading.
+### How retrieval works
 
-Scoped MCP now uses brief responses by default. Pass a session ID directly to `search`, or use `context` with `tail: 512` to read the end of a long turn. Use `view: "full"` for per-hit paths. See the [profile guide](docs/scoped-history.md) for configuration, supported formats, privacy limits and rollback. Web history requires local exports. Unset `DEX_PROFILE` to use the standard CLI described below.
+```text
+Approved histories and exports
+  → dex sync → normalized chats, messages and optional coding events
+  → private SQLite snapshot with an FTS5 index
+  → scoped reads from the CLI or one of two MCP interfaces
+```
 
-## Features
+| Scoped server | Tools | Use it for |
+| --- | --- | --- |
+| `dex serve` | `recall` | Collecting several facts, reading adjacent turns and following references across sessions |
+| `dex serve --standard` | `search`, `recent`, `context`, `conversations`, `messages`, `events`, `query` | Browsing without a keyword, precise filtering, advanced queries or existing clients |
+
+Configure your MCP client to launch the absolute path to `dex` with arguments `["serve"]` and set **`DEX_PROFILE` in the launcher's environment** to the absolute profile path. Without that variable, the command starts the separate [unscoped server](#unscoped-mcp-server).
+
+For example, an agent can call `recall` once to look up a phrase, inspect message 47 and check for a user decision.
+
+```json
+{
+  "project": "demo",
+  "account": "personal",
+  "workspace": "home",
+  "requests": [
+    {"find": "cache invalidation", "around": 2},
+    {"session": "session-17", "at": 47},
+    {"find": "rollback", "role": "user"}
+  ]
+}
+```
+
+Each batch accepts up to 16 lookups. Read each result's `columns` and `rows` together. Follow `resume` for unfinished batches and `cursor` for long messages. A response is capped at 10 KiB before the RPC envelope. Suggested links carry `via` and `sourceTurn`. Check that the linked message refers to the same device, feature and decision before citing it. Set `links: false` on a lookup to omit suggestions.
+
+[Scoped setup, tool reference and rollback](docs/scoped-history.md) · [Architecture and benchmark](docs/architecture.md)
+
+## Unscoped CLI features
 
 - **Full-text search** across all your AI conversations
-- **Scoped search** supports whole identifiers, partial names, alternative terms, chronological results and one hit per chat
 - **File path search** - find conversations by file (e.g., `--file auth.ts`)
 - **Interactive TUI** with vim-style navigation (j/k, Enter, Esc)
 - **Project context** - see which files were discussed and edited
@@ -39,7 +72,7 @@ Scoped MCP now uses brief responses by default. Pass a session ID directly to `s
 - **AI chat** - `dex chat` launches an AI assistant with access to your conversation history
 - **Local index** - sync and search keep the conversation database on disk
 
-## Supported Sources
+## Unscoped sources
 
 | Source | Status |
 |--------|--------|
@@ -66,7 +99,9 @@ cd agentdex
 bun install
 ```
 
-## Quick Start
+## Unscoped quick start
+
+These commands use the default local store with `DEX_PROFILE` unset. Only run an unscoped sync if you intend to index the supported local sources.
 
 ```bash
 # Index your conversations
@@ -285,9 +320,9 @@ dex billing import data.csv   # Import from CSV
 dex billing stats             # View billing analytics
 ```
 
-## MCP Server
+## Unscoped MCP server
 
-agentdex exposes an MCP (Model Context Protocol) server for AI agent integration:
+With `DEX_PROFILE` unset, the existing LanceDB-backed MCP server provides five tools.
 
 ```bash
 dex serve   # Start MCP server (usually auto-launched)
@@ -304,7 +339,7 @@ Configure in your MCP client to give AI agents access to your coding history.
 
 ## Data Storage
 
-All data is stored locally in `~/.dex/`:
+The unscoped CLI uses `~/.dex/` by default. Scoped profiles keep their own separate snapshots.
 
 ```
 ~/.dex/
@@ -316,6 +351,7 @@ All data is stored locally in `~/.dex/`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `DEX_PROFILE` | Absolute path to a private scoped profile | Unset |
 | `DEX_DATA_DIR` | Custom data directory | `~/.dex` |
 
 ## Development
@@ -334,7 +370,12 @@ Search runs locally without model downloads or background inference. The standar
 
 ### Upgrading from 0.6.0
 
-Stop running sync jobs and old background workers before switching versions. Existing profiles remain searchable. New tables store text and metadata only. Standard unscoped indexes retain old model files and unused columns. Scoped profiles migrate on sync as described above. For a smaller index, build a separate fresh profile from the same approved sources, verify coverage, then switch the launcher. Keep the original if any source is unavailable. The hidden `embed` command and the `hybrid` search mode are retired. Standard `status` now reports counts. Scoped `status` retains its source checkpoints.
+1. Pause old sync jobs and embedding workers. Back up the profile and its active generation together before upgrading. Keep a copy of the old launcher for rollback.
+2. Install 0.7.0. If your scoped client expects `search`, `recent` or `context`, switch its arguments to `["serve", "--standard"]`. Set `view: "full"` on requests that need paths. Otherwise use `["serve"]` for recall.
+3. With the same `DEX_PROFILE` set, run `dex sync --dry-run` and inspect source errors. Run `dex sync` to migrate authorized rows to SQLite, even when no files changed. The writer replaces the previous generation. Check `dex status` for `backend: "sqlite-fts5"`, counts, held records and source errors.
+4. Restart the MCP client to refresh its tool catalog. An existing LanceDB profile stays on the individual tools until migration. The old CLI cannot read the new snapshot. See [rollback](docs/scoped-history.md#refresh-and-rollback).
+
+**Embedding retirement.** Remove jobs invoking `dex embed` and requests for hybrid search. Search is lexical. Use exact identifiers, alternative words or explicit substrings for hard-to-find text. The unscoped CLI still uses LanceDB full-text search and `dex status` now reports counts. Upgrading does not delete old model downloads or unused vector columns. To reclaim space, verify a fresh index and source coverage before retiring any old data. Preserve the original if a source is unavailable.
 
 ## License
 

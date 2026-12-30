@@ -210,8 +210,19 @@ export function scoped(program: Command) {
   search.action(async (terms: string[], opts) =>
     print(await lookup(home, { ...opts, query: terms.join(' ') || undefined })),
   );
-  program.command('serve').option('--recall', 'Expose the experimental batched recall interface only').action(async (options) => {
-    const { startScopedServer } = await import('../../mcp/server');
-    await startScopedServer(home, options.recall);
-  });
+  program
+    .command('serve')
+    .description('Start read-only MCP over stdio (recall by default on SQLite profiles)')
+    .option('--standard', 'Expose the seven individual search, browsing and query tools')
+    .option('--recall', 'Require the batched recall interface')
+    .action(async (options) => {
+      if (options.standard && options.recall) throw Error('Choose either --standard or --recall');
+      config(home);
+      const state = status(home);
+      // Keep older profiles searchable until their first successful SQLite sync.
+      const legacy = !!state.generation && state.backend !== 'sqlite-fts5';
+      if (legacy && options.recall) throw Error('Recall requires SQLite. Back up the profile and run dex sync first.');
+      const { startScopedServer } = await import('../../mcp/server');
+      await startScopedServer(home, !options.standard && !legacy);
+    });
 }

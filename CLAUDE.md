@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-agentdex is a local search engine for coding agent conversations. It indexes conversations from various AI coding tools (Cursor, Claude Code, Codex, OpenCode) into a local LanceDB database with full-text search.
+agentdex is a local search engine for coding agent conversations. It indexes conversations from various AI coding tools (Cursor, Claude Code, Codex, OpenCode) using SQLite FTS5 for scoped profiles and LanceDB FTS for the unscoped CLI. See [architecture](docs/architecture.md).
 
 ## Tech Stack
 
 - **Runtime**: Bun (preferred) or Node.js with tsx
 - **Language**: TypeScript (strict mode)
-- **Database**: LanceDB (local FTS database)
+- **Database**: SQLite FTS5 (scoped), LanceDB FTS (unscoped)
 - **UI**: Ink (React for CLI) + fullscreen-ink for terminal UI
 - **Schema Validation**: Zod
 - **MCP**: Model Context Protocol server for AI agent integration
@@ -65,7 +65,7 @@ src/
 │   ├── repository.ts   # Data access layer
 │   └── analytics.ts    # Stats/analytics queries (supports TokenView)
 ├── mcp/
-│   └── server.ts       # MCP server with stats/list/search/get tools
+│   └── server.ts       # Scoped recall, seven-tool standard server and unscoped tools
 ├── schema/
 │   └── index.ts        # Zod schemas for all entities
 ├── utils/
@@ -234,7 +234,9 @@ Four-level navigation pattern:
 
 ## MCP Server
 
-The MCP server (`src/mcp/server.ts`) exposes tools for AI agent integration:
+With `DEX_PROFILE` set, `dex serve` defaults to `recall` on SQLite. Use `--standard` for individual tools. Keep filtering in `src/db/scoped.ts`, snapshot writes in `history.ts`, structured reads in `compose.ts` and batched pagination in `recall.ts`. Test the packaged entry with `npm run test:scoped` after building. Never use a personal profile in tests.
+
+The unscoped MCP server exposes these tools:
 
 | Tool | Description |
 |------|-------------|
@@ -246,7 +248,7 @@ The MCP server (`src/mcp/server.ts`) exposes tools for AI agent integration:
 
 All tools support `branch` filtering for git-aware queries.
 
-## Search Capabilities
+## Unscoped search capabilities
 
 ### Search Modes
 1. **Full-text search** uses LanceDB FTS.
@@ -355,7 +357,7 @@ Automatic detection and repair of "fragment not found" errors:
 
 ## Testing
 
-**366+ tests** covering adapters, database, utilities, schema, and CLI commands.
+The suites cover adapters, database, utilities, schema, and CLI commands.
 
 ```bash
 bun run test:all            # Run all tests (Bun + Node.js Cursor tests)

@@ -81,7 +81,7 @@ test('scoped CLI and MCP filter first, replay, interruption, deletion and isolat
   assert.equal(run('search', 'lab_x-7', '--account', 'two').total, 1);
   const client = new Client({ name: 'fixture', version: '1' });
   await client.connect(
-    new StdioClientTransport({ command: process.execPath, args: [entry, 'serve'], env }),
+    new StdioClientTransport({ command: process.execPath, args: [entry, 'serve', '--standard'], env }),
   );
   t.after(() => client.close());
   const call = async (args: object) =>
@@ -438,7 +438,7 @@ test('recent ranks across batches and filters before selecting one dated turn pe
   writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources: [source] }), { mode: 0o600 });
   execFileSync(process.execPath, [entry, 'sync'], { env });
   const client = new Client({ name: 'fixture', version: '1' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'serve'], env }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'serve', '--standard'], env }));
   t.after(() => client.close());
   const recent = async (args: object) => {
     const reply = await client.callTool({ name: 'recent', arguments: { ...scope, role: 'user', ...args } });
@@ -495,7 +495,7 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   set({});
   sync();
   const client = new Client({ name:'fixture', version:'1' });
-  await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve'],env}));
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve','--standard'],env}));
   t.after(()=>client.close());
   const call = async (name:string,args:object) => {
     const reply=await client.callTool({name,arguments:args});
@@ -507,8 +507,9 @@ test('sequences, projections, proximity and opt-in Codex events obey the profile
   set({codingEvents:true});
   sync();
   const batch = new Client({name:'batch-fixture', version:'1'});
-  await batch.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve','--recall'],env}));
+  await batch.connect(new StdioClientTransport({command:process.execPath,args:[entry,'serve'],env}));
   t.after(()=>batch.close());
+  assert.equal(batch.getServerVersion()?.version, version);
   const catalog = await batch.listTools();
   assert.deepEqual(catalog.tools.map(t=>t.name), ['recall']);
   assert(catalog.tools[0].annotations?.readOnlyHint);
@@ -900,4 +901,24 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
   for (const find of ['bedside light','doorbell','motion sensor','dock outage','north entrance','air filter','stuck uploads','lag spike','slow checkout','duplicate charge',
     'station outage','missing boats','lookup mismatch','refund policy','damaged crates','check cache'])
     assert.equal((await search(find)).length,1);
+});
+
+
+test('scoped serve keeps the legacy catalog until sync and rejects conflicting modes', async (t) => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-legacy-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const entry = resolve(process.env.DEX_TEST_ENTRY || 'dist/index.js');
+  const env = { HOME: home, DEX_PROFILE: home, PATH: process.env.PATH! };
+  writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources: [] }), { mode: 0o600 });
+  writeFileSync(join(home, 'current.json'), JSON.stringify({ generation: 'gen-abcd', sources: {} }));
+  const client = new Client({ name: 'legacy', version: '1' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'serve'], env }));
+  t.after(() => client.close());
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  for (const name of ['search', 'recent', 'context']) assert(names.includes(name));
+  assert(!names.includes('recall'));
+  const serve = (...args: string[]) =>
+    execFileSync(process.execPath, [entry, 'serve', ...args], { env, stdio: 'pipe' });
+  assert.throws(() => serve('--recall'), /Recall requires SQLite/);
+  assert.throws(() => serve('--standard', '--recall'), /Choose either/);
 });

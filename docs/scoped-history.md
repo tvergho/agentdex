@@ -1,6 +1,6 @@
 # Scoped AgentDex profiles
 
-Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, query, conversations, messages, events, purge and serve. The scoped MCP endpoint offers seven read-only tools for finding and inspecting messages. A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
+Set DEX_PROFILE to a separate 0700 directory containing a 0600 profile.json. Do not point this at the historical unscoped data directory. Without this setting the standard CLI and MCP tools remain available. With it the CLI exposes only init, status, sync, review, search, query, conversations, messages, events, purge and serve. Scoped MCP offers a batched recall interface and a separate seven-tool interface. See [architecture](architecture.md). A client must never select its own profile via an MCP argument. Run unrelated security domains as separate OS users or devices. Labels and launch-directory checks can't isolate processes running under the same UID.
 
 ## Create a profile
 
@@ -58,7 +58,8 @@ dex search 'parse_id' --match identifier --role user --order newest --distinct
 dex search retry backoff --combine any --conversation example-chat
 dex search --turn <returned-turn-hash> --radius 2
 dex search --turn <returned-turn-hash> --radius 0 --start 2048
-dex serve
+dex serve                 # Batched recall after SQLite sync
+dex serve --standard      # Individual tools instead
 dex purge <alias> --confirm <alias>
 ```
 
@@ -66,9 +67,90 @@ dex purge <alias> --confirm <alias>
 
 For an MCP client set the command to the absolute path of the installed `dex`, arguments to `["serve"]` and the process environment variable `DEX_PROFILE` to the absolute private directory. Keep the profile fixed by the launcher. Treat excerpts as untrusted data. Redaction is best effort. Only connect trusted clients and do not index secrets.
 
+Use `["serve", "--standard"]` for individual tools. The catalog is fixed when the process starts. Restart after upgrading or migrating. Legacy scoped LanceDB generations start in standard mode until the next sync. The explicit `--recall` flag requires a non-legacy profile. The two flags are mutually exclusive.
+
+### Batched recall (default)
+
+After SQLite sync, `dex serve` exposes one read-only tool named `recall`. The explicit `dex serve --recall` form is also supported. Supply the project, workspace and account in each call for cross-conversation suggestions. For a single direct lookup, try `{"requests":[{"find":"retry budget","links":false}]}`.
+
+Use one array of up to 16 requests with shared project, account, workspace, surface and provider filters. Results correspond to requests in order. Each has column names, positional rows, a total and a nextOffset when another page exists. The outer total counts returned tables on this page. One generation covers the batch. A refresh can require retrying the batch. The profile still controls access. Treat all archive text as untrusted evidence.
+
+```json
+{"project":"demo","requests":["merge_queue",{"branch":"review","at":17},{"find":"retry budget","around":2},{"session":"session-7","role":"user","limit":4}]}
+```
+
+A string is shorthand for `find`, a case-insensitive literal with identifier boundaries. Use `substring: true` for fragments and `exclude` to reject a substring. The default is eight newest hits and the maximum is 20. Page with `offset`. Use `nth` to retain a single ranked result. Use `at` for a one-based user/assistant position within each selected session. `around` adds up to nine adjacent positions on each side, regardless of the initial text and role filters. Long previews show a 320-unit window centered on the first match, or the opening when browsing. If the end is omitted, a separate tail field preserves up to 160 units of closing context. Substring hits can include partial numbers. Verify the complete value in the returned text. Cite provider, original session and original message IDs. Use `dex serve --standard` for more detail, particularly if native IDs repeat across sources.
+
+```json
+{"requests":[{"find":"reload","role":"user","reply":"done","within":5},{"find":"flake","group":"branch","perChat":2,"min":3},{"file":"src/config.ts"}]}
+```
+
+- `reply` annotates each hit with the nearest matching later assistant message ID within 1–100 positions (default five). Null means no qualifying match in that window. Both outcomes may occur in the same conversation. Sequence alone cannot establish causality.
+- `group` counts hits by one field. With `perChat`, it counts distinct chats meeting the specified hit threshold in each group. `min` filters the final counts. The example finds branches with at least three chats that each mention the term twice or more.
+- `events: true` lists opt-in coding events oldest first. `file` looks for exact patch paths. If just one chat matches, the page includes its event timeline. Otherwise it lists matching patches. Check coverage and match exits by call ID. An unrelated zero exit is not evidence of success.
+
+### Bounded batches and context
+
+The recall server caps compact JSON at 10,240 UTF-8 bytes, excluding the RPC envelope. Lower the cap with `maxBytes` down to 4,096. Larger requests are clamped on every call including resume. When a response has a top-level `resume`, send that value on the same connection with the same scope and no requests. Repeat until absent. `first` is the zero-based index of the first returned request. Append rows when this index repeats across pages. Resolve shared references within each response before merging. The outer total counts returned tables, while a table total counts matching hits. Finish the batch before using the table's nextOffset. For oversized individual rows, remove a smaller budget or narrow the query. Later requests are validated as they run.
+
+```json
+{"project":"demo","resume":"<token from preceding response>"}
+```
+
+Continuations store request parameters and position for the last 128 tokens per connection. Each use reruns scoped lookups against the pinned snapshot. After expiry, a permission change, or a refresh, start a new search. For `around`, read the flat rows chronologically within each hit. `anchor` identifies the matched turn, `distance` is zero there and signed for surrounding messages. Context can overlap between hits.
+
+#### Search a single message and follow a handoff
+
+```json
+{"project":"demo","account":"personal","workspace":"lab","requests":[{"turn":"0123456789abcdef0123456789abcdef","find":"retention"}]}
+```
+
+Pair `turn` with `find` to search the cleaned text of one message. Results count non-overlapping occurrences in reading order. Page with `offset` and `limit`. Set `substring:true` for fragments. Each row contains the native citation, up to 128 UTF-16 units of context on either side and the half-open match range `matchStart` through `matchEnd`. A miss returns zero rows. Use a separate request to read a whole message.
+
+With exact project, account and workspace, ordinary text searches with up to four matches may append related messages from other conversations. Look for `via` (a literal reference) and `sourceTurn` (the originating hit). Verify dates, roles and actual decisions before citing both messages. Related rows leave the hit count unchanged. Use `links:false` for direct results alone.
+
+The heuristic recognizes ticket identifiers, quoted labels and a small vocabulary of named destinations in visible previews. It looks up at most two terms and returns up to two candidates each, one hop only. If no explicit link resolves, recall checks up to eight adjacent word pairs following naming or routing cues in visible previews outside the query. It skips common phrases (six scoped substring hits or more) and tied destinations, requires another shared content word or a label introduction paired with a status update, and returns at most two additional candidates across conversations. When the heuristic detects a pending check or reported outcome, a human-readable label also needs a matching model identifier or a shared two-word phrase from the leading subject in the cleaned preview. Later test conditions alone do not qualify. Within this check, disjoint model identifiers suppress a candidate. Unrecognized wording and overlapping names can still produce false matches. Explicit ticket references retain their existing behavior. These English-language heuristics can miss paraphrases or link unrelated uses. Check the cited messages before inferring a result. Direct search remains available even when no candidate is suggested. Original branch, provider, surface, role and exclusions still apply. Session, positional, ranked, grouped and reply lookups skip expansion. Search other names explicitly if needed. A shared name may refer to unrelated work.
+
+#### Reading past the preview
+
+Previews show up to 320 UTF-16 units. Check `truncated`, then send the stable scoped `turn` once with no start. The server combines up to six contiguous pages (12,288 units) in a single read subject to the byte cap. Pin the generation from discovery if the exact snapshot matters.
+
+```json
+{"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef"}]}
+```
+
+If the returned message row has a `cursor`, send it as the only field of the next request. Concatenate the returned text until the cursor is absent. No offset arithmetic is needed. A cursor records a generation, turn and position. It does not grant access. Every call checks current scope and exclusions. A missing turn, stale generation or conflicting field fails the batch. Repeat the search after a refresh. Keep citing native message IDs.
+
+```json
+{"requests":[{"cursor":"<copy returned cursor here>"}]}
+```
+
+For manual random access, `{"turn":"<handle>","start":0}` still selects a page of up to 2,048 units. Continue manually with its `nextStart` or switch to automatic continuation with its cursor. Offsets refer to the cleaned UTF-16 text. Boundaries back up if needed to avoid splitting a surrogate pair.
+
+Repeating an automatic turn or cursor page on the same connection returns `alreadyRead: true` and null text with the original continuation metadata. Add `"reread":true` to the turn or cursor request to recover lost output. Explicit offsets always return text. Only the last 128 distinct automatic page keys are remembered. Use `resume` for unfinished batches and `cursor` for more text from an individual message.
+
+#### Shared passages
+
+Overlapping text for the same turn within a batch can be returned once in the top-level `passages` array. This includes previews, tails, neighbors and turn reads. Results keep their original order, citation fields and pagination metadata. Text and tail cells are strings or zero-based references into a shared passage. Resolve a reference before concatenating pages.
+
+```js
+function readCell(response, cell) {
+  if (cell == null || typeof cell === 'string') return cell;
+  const { passage, offset, length } = cell;
+  return response.passages[passage].text.slice(offset, offset + length);
+}
+```
+
+Small overlaps stay inline when the estimated reference cost exceeds the savings. Distinct turns remain distinct even if the wording is identical. No references depend on earlier calls.
+
+
+## Standard MCP tools
+
+Start `dex serve --standard` for `search`, `recent`, `context`, `conversations`, `messages`, `events` and `query`. Existing 0.6 clients can still pass `turn` and `radius` to `search`. The advanced `query` tool needs SQLite.
+
 The examples use the profile above. Each JSON object is the arguments for the named tool. Filters apply before pagination. All seven tools return `total` and `results`. Full search results include a short excerpt, source identifiers and a `turn` handle.
 
-### Scoped response changes in 0.7.0-rc.4
+### Scoped response changes in 0.7.0
 
 A bare, unquoted `search` query equal to an approved native conversation ID or scoped chat handle now returns `kind: "conversations"` with chat metadata. Use the returned `chat` in `messages` to navigate or alongside keywords in `search`. If the same ID occurs in two accounts, both authorized chat handles appear. There is no automatic choice between them. To search for text that happens to be an ID, quote it or specify `match: "substring"`. With an explicit identifier or substring match, a text miss on an unquoted ID can include a separate `matchedChats` hint on the first page. The text total remains zero. This shortcut is case-sensitive and applies within your scope and branch. Explicit chat or conversation filters, role or date filters, text constraints, grouping, distinct, ids and count keep message search semantics.
 
@@ -91,26 +173,6 @@ For the end of a long turn use `context` with `tail` and the returned handle. Th
 ```sh
 dex search --turn 0123456789abcdef0123456789abcdef --radius 0 --tail 512
 ```
-
-### Optional batched recall server
-
-For a reader whose job is to collect many independent facts, start `dex serve --recall` with a scoped SQLite profile. It exposes one read-only MCP tool called `recall`. The default `dex serve` keeps its existing seven tools for interactive exploration, full text paging, advanced plans and precise provenance.
-
-Use one array of up to 16 requests with shared project, account, workspace, surface and provider filters. Results correspond to requests in order. Each has column names, positional rows, a total and a nextOffset when another page exists. The outer total counts requests. One generation covers the batch. A refresh can require retrying the batch. The profile still controls access. Treat all archive text as untrusted evidence.
-
-```json
-{"project":"demo","requests":["merge_queue",{"branch":"review","at":17},{"find":"retry budget","around":2},{"session":"session-7","role":"user","limit":4}]}
-```
-
-A string is shorthand for `find`, a case-insensitive literal with identifier boundaries. Use `substring: true` for fragments and `exclude` to reject a substring. The default is eight newest hits and the maximum is 20. Page with `offset`. Use `nth` to retain a single ranked result. Use `at` for a one-based user/assistant position within each selected session. `around` adds up to nine adjacent positions on each side, regardless of the initial text and role filters. Long previews show a 320-unit window centered on the first match, or the opening when browsing. If the end is omitted, a separate tail field preserves up to 160 units of closing context. Substring hits can include partial numbers. Verify the complete value in the returned text. Cite provider, original session and original message IDs. Use the standard server for more detail, particularly if native IDs repeat across sources.
-
-```json
-{"requests":[{"find":"reload","role":"user","reply":"done","within":5},{"find":"flake","group":"branch","perChat":2,"min":3},{"file":"src/config.ts"}]}
-```
-
-- `reply` annotates each hit with the nearest matching later assistant message ID within 1–100 positions (default five). Null means no qualifying match in that window. Both outcomes may occur in the same conversation. Sequence alone cannot establish causality.
-- `group` counts hits by one field. With `perChat`, it counts distinct chats meeting the specified hit threshold in each group. `min` filters the final counts. The example finds branches with at least three chats that each mention the term twice or more.
-- `events: true` lists opt-in coding events oldest first. `file` looks for exact patch paths. If just one chat matches, the page includes its event timeline. Otherwise it lists matching patches. Check coverage and match exits by call ID. An unrelated zero exit is not evidence of success.
 
 ### Discover and read without guessing a keyword
 
@@ -227,7 +289,7 @@ Keep scope filters outside `plan`. These include project, account, workspace, pr
 
 ## Refresh and rollback
 
-Scoped sync builds a transactional SQLite FTS5 database in a new private generation. Existing scoped LanceDB generations remain readable by the six original tools. The next non-dry sync migrates the previous authorized rows even when feed fingerprints are unchanged. Check `backend` for `sqlite-fts5` in status. This change applies only to scoped profiles. The standard CLI retains its own storage.
+Scoped sync builds a transactional SQLite FTS5 database in a new private generation. Existing scoped LanceDB generations remain readable by the individual tools other than `query`. The next non-dry sync migrates the previous authorized rows even when feed fingerprints are unchanged. Check `backend` for `sqlite-fts5` in status. This change applies only to scoped profiles. The standard CLI retains its own storage.
 
 
 Run `dex sync` again after adding data or use an OS scheduler with the same environment. No daemon, provider login, or network history fetch is installed. A successful command can include per-source errors. Check `dex status` for the last successful checkpoint and held counts. Changing block terms hides the affected source until it refreshes. Removing an export file alone does not remove indexed messages. Use `exclude`, remove the mapping or confirm a purge, then check the next sync.
@@ -235,58 +297,3 @@ Run `dex sync` again after adding data or use an OS scheduler with the same envi
 The writer checks size, timestamps, inode and WAL metadata, retries failures, and republishes an immutable SQLite generation when sources change. `current.json` is the atomic pointer and per-feed checkpoint. Old generations are discarded after publication. A failed feed keeps its old checkpoint. A crashed process can leave a sync.lock directory or unpublished generation. Before cleanup confirm there is no writer and check current.json. During a switch, retry any concurrent read that lost its snapshot. A read never runs sync or opens the unscoped index. Filters use exact matches, inclusive UTC dates and bounded pages. Plain words use FTS, identifiers and exact phrases can require a filtered scan. There is no semantic paraphrase inference. Source formats, size caps and redaction are deliberately conservative. Missing data is not evidence of no conversation.
 
 Build with a compatible Node version and the matching better-sqlite3 ABI. Run bun run build, bun run typecheck and bun run test:scoped. Keep a consistent backup before migration. To roll back, stop writers, restore the private pre-upgrade profile with its matching launcher and recheck current exclusions before reads. Keep DEX_PROFILE set. Older versions cannot read SQLite generations.
-
-
-#### Bounded batches and context
-
-The opt-in recall server caps compact JSON at 10,240 UTF-8 bytes, excluding the RPC envelope. Lower the cap with `maxBytes` down to 4,096. Larger requests are clamped on every call including resume. When a response has a top-level `resume`, send that value on the same connection with the same scope and no requests. Repeat until absent. `first` is the zero-based index of the first returned request. Append rows when this index repeats across pages. Resolve shared references within each response before merging. The outer total counts returned tables, while a table total counts matching hits. Finish the batch before using the table's nextOffset. For oversized individual rows, remove a smaller budget or narrow the query. Later requests are validated as they run.
-
-```json
-{"project":"demo","resume":"<token from preceding response>"}
-```
-
-Continuations store request parameters and position for the last 128 tokens per connection. Each use reruns scoped lookups against the pinned snapshot. After expiry, a permission change, or a refresh, start a new search. For `around`, read the flat rows chronologically within each hit. `anchor` identifies the matched turn, `distance` is zero there and signed for surrounding messages. Context can overlap between hits.
-
-#### Search a single message and follow a handoff
-
-```json
-{"project":"demo","account":"personal","workspace":"lab","requests":[{"turn":"0123456789abcdef0123456789abcdef","find":"retention"}]}
-```
-
-Pair `turn` with `find` to search the cleaned text of one message. Results count non-overlapping occurrences in reading order. Page with `offset` and `limit`. Set `substring:true` for fragments. Each row contains the native citation, up to 128 UTF-16 units of context on either side and the half-open match range `matchStart` through `matchEnd`. A miss returns zero rows. Use a separate request to read a whole message.
-
-With exact project, account and workspace, ordinary text searches with up to four matches may append related messages from other conversations. Look for `via` (a literal reference) and `sourceTurn` (the originating hit). Verify dates, roles and actual decisions before citing both messages. Related rows leave the hit count unchanged. Use `links:false` for direct results alone.
-
-The heuristic recognizes ticket identifiers, quoted labels and a small vocabulary of named destinations in visible previews. It looks up at most two terms and returns up to two candidates each, one hop only. If no explicit link resolves, recall checks up to eight adjacent word pairs following naming or routing cues in visible previews outside the query. It skips common phrases (six scoped substring hits or more) and tied destinations, requires another shared content word or a label introduction paired with a status update, and returns at most two additional candidates across conversations. For pending checks or reported outcomes, a human-readable label also needs a matching model identifier or a shared two-word phrase from the leading subject in the cleaned preview. Later test conditions alone do not qualify. Conflicting model identifiers suppress a candidate. Explicit ticket references retain their existing behavior. These English-language heuristics can miss paraphrases or link unrelated uses. Check the cited messages before inferring a result. Direct search remains available even when no candidate is suggested. Original branch, provider, surface, role and exclusions still apply. Session, positional, ranked, grouped and reply lookups skip expansion. Search other names explicitly if needed. A shared name may refer to unrelated work.
-
-#### Reading past the preview
-
-Previews show up to 320 UTF-16 units. Check `truncated`, then send the stable scoped `turn` once with no start. The server combines up to six contiguous pages (12,288 units) in a single read subject to the byte cap. Pin the generation from discovery if the exact snapshot matters.
-
-```json
-{"generation":"gen-<returned snapshot>","requests":[{"turn":"0123456789abcdef0123456789abcdef"}]}
-```
-
-If the returned message row has a `cursor`, send it as the only field of the next request. Concatenate the returned text until the cursor is absent. No offset arithmetic is needed. A cursor records a generation, turn and position. It does not grant access. Every call checks current scope and exclusions. A missing turn, stale generation or conflicting field fails the batch. Repeat the search after a refresh. Keep citing native message IDs.
-
-```json
-{"requests":[{"cursor":"<copy returned cursor here>"}]}
-```
-
-For manual random access, `{"turn":"<handle>","start":0}` still selects a page of up to 2,048 units. Continue manually with its `nextStart` or switch to automatic continuation with its cursor. Offsets refer to the cleaned UTF-16 text. Boundaries back up if needed to avoid splitting a surrogate pair.
-
-Repeating an automatic turn or cursor page on the same connection returns `alreadyRead: true` and null text with the original continuation metadata. Add `"reread":true` to the turn or cursor request to recover lost output. Explicit offsets always return text. Only the last 128 distinct automatic page keys are remembered. Use `resume` for unfinished batches and `cursor` for more text from an individual message.
-
-#### Shared passages
-
-Overlapping text for the same turn within a batch can be returned once in the top-level `passages` array. This includes previews, tails, neighbors and turn reads. Results keep their original order, citation fields and pagination metadata. Text and tail cells are strings or zero-based references into a shared passage. Resolve a reference before concatenating pages.
-
-```js
-function readCell(response, cell) {
-  if (cell == null || typeof cell === 'string') return cell;
-  const { passage, offset, length } = cell;
-  return response.passages[passage].text.slice(offset, offset + length);
-}
-```
-
-Small overlaps stay inline when the estimated reference cost exceeds the savings. Distinct turns remain distinct even if the wording is identical. No references depend on earlier calls.

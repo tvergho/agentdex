@@ -1,7 +1,7 @@
 {
   "name": "agentdex",
-  "version": "0.7.0-rc.4",
-  "description": "Local search for AI coding conversations and approved chat exports, with optional scoped profiles and read-only MCP search",
+  "version": "0.7.0",
+  "description": "Local full-text search for AI coding conversations with scoped SQLite FTS5 profiles and batched MCP recall",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -35,7 +35,8 @@
   "files": [
     "dist",
     "bin",
-    "docs/scoped-history.md"
+    "docs/scoped-history.md",
+    "docs/architecture.md"
   ],
   "engines": {
     "node": ">=18 <23"

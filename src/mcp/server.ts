@@ -558,7 +558,7 @@ export async function startMcpServer(): Promise<void> {
   await server.connect(transport);
 }
 
-export async function startScopedServer(home: string, recallOnly = false): Promise<void> {
+export async function startScopedServer(home: string, recallOnly: boolean): Promise<void> {
   const { Query, lookup, browse, Conversations, Messages, Events, BrowseError } = await import('../db/scoped');
   const server = new McpServer({ name: 'agentdex', version });
   const q = Query.shape;
