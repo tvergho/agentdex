@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { compose, PlanError } from './compose';
 import { sharePassages } from './recall-passages';
-import { messageWindow } from './message-window';
+import { relatedRows } from './recall-links';
+import { findWindows, messageWindow } from './message-window';
 import { browse, Query } from './scoped';
 
 const term = z.string().trim().min(1).max(256);
@@ -12,6 +13,7 @@ const request = z.object({
   turn: Query.shape.turn,
   reread: z.literal(true).optional(),
   start: Query.shape.start,
+  links: z.boolean().optional(),
   find: term.optional(), substring: z.boolean().optional(), exclude: term.optional(),
   role: z.enum(['user', 'assistant']).optional(), session: term.optional(), branch: term.optional(),
   at: positive.optional(), around: z.number().int().min(0).max(9).optional(),
@@ -24,7 +26,7 @@ const request = z.object({
 }).strict();
 export const Recall = Query.pick({ project: true, workspace: true, account: true, provider: true, surface: true })
   .extend({ generation: z.string().min(1).max(128).optional(), requests: z.array(z.union([term, request])).min(1).max(16).optional(),
-    maxBytes: z.number().int().min(4096).max(32768).optional(), resume: z.string().uuid().optional() }).strict();
+    maxBytes: z.number().int().min(4096).optional().describe('Optional smaller budget. Server enforces 10240 bytes including on resume.'), resume: z.string().uuid().optional() }).strict();
 
 type Request = z.infer<typeof request>;
 type Scope = Omit<z.infer<typeof Recall>, 'requests' | 'maxBytes' | 'resume'>;
@@ -40,7 +42,7 @@ async function run(home: string, scope: Scope, q: Request, generation: string | 
   // the caller's current scope and the pinned snapshot on every read.
   const auto = q.start === undefined;
   if (q.reread) {
-    if (!auto || !(q.turn || q.cursor)) throw new PlanError('Use reread with an automatic turn or cursor.');
+    if (!auto || q.find || !(q.turn || q.cursor)) throw new PlanError('Use reread with an automatic turn or cursor.');
     q = {...q};
     delete q.reread;
   }
@@ -55,6 +57,18 @@ async function run(home: string, scope: Scope, q: Request, generation: string | 
   const filters = { ...scope, conversation, branch, generation };
   const page = { ...filters, limit, offset };
   if (q.start !== undefined && !q.turn) throw new PlanError('Supply turn for start.');
+  if (q.turn && q.find) {
+    if (Object.keys(q).some(k => !['turn','find','substring','offset','limit'].includes(k)))
+      throw new PlanError('Turn search accepts find, substring, offset and limit.');
+    const data = await compose(home, {...filters, limit:1, plan:{
+      where:[{field:'turn',value:q.turn}],
+      select:['conversation','provider','number','role','originalMessage','date','turn','text'],
+    }}, text => ({text}));
+    if (data.total !== 1) throw new PlanError('Turn unavailable in this scope. Search again.');
+    const {text,...identity} = data.results[0]!;
+    const {windows,...info} = findWindows(String(text),q.find,!!q.substring,offset,limit);
+    return {generation:data.generation, ...info, ...table(windows.map(w => ({...identity,...w})))};
+  }
   if (q.turn) {
     if (Object.keys(q).some(k => k !== 'turn' && k !== 'start'))
       throw new PlanError('Use only turn and start to page a message.');
@@ -107,6 +121,9 @@ async function run(home: string, scope: Scope, q: Request, generation: string | 
     select: group ? undefined : ['conversation','provider','number','role','originalMessage','date','turn','text',...(q.around ? ['chat'] : [])],
   } }, text => messageWindow(text, q));
   const {results, ...info} = data;
+  const links = q.find && q.links !== false && !q.group && !q.reply && !q.nth && !q.at && !q.session && data.total <= 4
+    ? await relatedRows(home,{...filters,generation:data.generation},results,q.find,q.role,q.exclude)
+    : [];
   if (q.around) {
     const flat: Row[] = [];
     for (const row of results) {
@@ -126,9 +143,9 @@ async function run(home: string, scope: Scope, q: Request, generation: string | 
         {...row, distance:0, anchor:row.turn},
         ...context.filter(r => Number(r.distance)>0));
     }
-    return { ...info, ...table(flat) };
+    return { ...info, ...table([...flat,...links]) };
   }
-  return { ...info, ...table(results) };
+  return { ...info, ...table([...results,...links]) };
 }
 
 type Input = string | Request;
@@ -163,7 +180,7 @@ export function createRecall(home: string) {
     if (resume && (!saved || saved.scope !== scopeKey || (pinned && saved.generation !== pinned)))
       throw new PlanError('Unknown resume token or changed scope. Restart the batch.');
     const requests = saved?.requests ?? inputs!;
-    const maxBytes = budget ?? saved?.maxBytes ?? 10240;
+    const maxBytes = Math.min(10240, budget ?? saved?.maxBytes ?? 10240);
     let generation = saved?.generation ?? pinned;
     const first = saved?.index ?? 0;
     const answers: Answer[] = [];
@@ -173,7 +190,7 @@ export function createRecall(home: string) {
     const finish = (index: number, row: number) => {
       const more = index < requests.length;
       const page = pack(generation!, answers, first, more ? token : undefined);
-      if (!fits(page)) throw new PlanError('Row too large. Increase maxBytes or narrow the query.');
+      if (!fits(page)) throw new PlanError('Row too large. Narrow the query or remove a smaller maxBytes.');
       if (more) remember(pending, token, { scope:scopeKey, generation:generation!, requests, index, row, maxBytes });
       for (const key of readKeys) remember(delivered,key,true);
       return page;
@@ -188,7 +205,7 @@ export function createRecall(home: string) {
       if (start && start >= answer.rows.length) throw new PlanError('Results changed. Restart the batch.');
       answer.rows = answer.rows.slice(start);
       let key: string | undefined;
-      if ((q.turn || q.cursor) && q.start === undefined) {
+      if ((q.turn || q.cursor) && !q.find && q.start === undefined) {
         const row = answer.rows[0]!;
         const field = (name: string) => row[answer.columns.indexOf(name)];
         key = JSON.stringify([scopeKey,generation,field('turn'),field('start') ?? 0,field('nextStart')]);
@@ -210,7 +227,7 @@ export function createRecall(home: string) {
           else high=mid;
         }
         if (low) answers.push({...answer,rows:answer.rows.slice(0,low)});
-        if (!answers.length) throw new PlanError('Row too large. Increase maxBytes or narrow the query.');
+        if (!answers.length) throw new PlanError('Row too large. Narrow the query or remove a smaller maxBytes.');
         return finish(index,start+low);
       }
       answers.push(answer);

@@ -53,3 +53,41 @@ export function messageWindow(text: string, opts: { find?: string; substring?: b
     ...(!paging && end < length ? { tail: text.slice(boundary(text, Math.max(end, length - 160))) } : {}),
   };
 }
+
+// Scan the cleaned message once. Map only the requested page back to original
+// UTF-16 offsets, including when case folding expands a character.
+export function findWindows(text: string, find: string, substring: boolean, offset: number, limit: number) {
+  const folded = text.toLowerCase();
+  const term = find.toLowerCase();
+  const hits: {start: number; end: number}[] = [];
+  let total = 0;
+  for (let i = position(folded, term, !substring); i >= 0;
+    i = position(folded, term, !substring, i + term.length)) {
+    if (total >= offset && hits.length < limit) hits.push({start:i, end:i + term.length});
+    total++;
+  }
+  if (hits.length && folded.length !== text.length) {
+    let mapped = 0, original = 0;
+    const translate = (n: number, end: boolean) => {
+      while (mapped < n) {
+        const ch = String.fromCodePoint(text.codePointAt(original)!);
+        const next = mapped + ch.toLowerCase().length;
+        if (next > n && !end) break;
+        mapped = next;
+        original += ch.length;
+      }
+      return original;
+    };
+    for (const hit of hits) {
+      hit.start = translate(hit.start,false);
+      hit.end = translate(hit.end,true);
+    }
+  }
+  const windows = hits.map(({start:matchStart,end:matchEnd}) => {
+    const start = boundary(text, Math.max(0,matchStart-128));
+    const end = boundary(text, Math.min(text.length,matchEnd+128));
+    return {text:text.slice(start,end), start, matchStart, matchEnd, length:text.length,
+      truncated:start>0 || end<text.length};
+  });
+  return {windows, total, nextOffset:total>offset+limit ? offset+limit : undefined};
+}

@@ -239,13 +239,25 @@ Build with a compatible Node version and the matching better-sqlite3 ABI. Run bu
 
 #### Bounded batches and context
 
-The opt-in recall server caps compact JSON at 10,240 UTF-8 bytes by default, excluding the RPC envelope. Choose `maxBytes` from 4,096 through 32,768. When a response has a top-level `resume`, send that value on the same connection with the same scope and no requests. Repeat until absent. `first` is the zero-based index of the first returned request. Append rows when this index repeats across pages. Resolve shared references within each response before merging. The outer total counts returned tables, while a table total counts matching hits. Finish the batch before using the table's nextOffset. Oversized individual rows require a larger budget or narrower query. Later requests are validated as they run.
+The opt-in recall server caps compact JSON at 10,240 UTF-8 bytes, excluding the RPC envelope. Lower the cap with `maxBytes` down to 4,096. Larger requests are clamped on every call including resume. When a response has a top-level `resume`, send that value on the same connection with the same scope and no requests. Repeat until absent. `first` is the zero-based index of the first returned request. Append rows when this index repeats across pages. Resolve shared references within each response before merging. The outer total counts returned tables, while a table total counts matching hits. Finish the batch before using the table's nextOffset. For oversized individual rows, remove a smaller budget or narrow the query. Later requests are validated as they run.
 
 ```json
 {"project":"demo","resume":"<token from preceding response>"}
 ```
 
 Continuations store request parameters and position for the last 128 tokens per connection. Each use reruns scoped lookups against the pinned snapshot. After expiry, a permission change, or a refresh, start a new search. For `around`, read the flat rows chronologically within each hit. `anchor` identifies the matched turn, `distance` is zero there and signed for surrounding messages. Context can overlap between hits.
+
+#### Search a single message and follow a handoff
+
+```json
+{"project":"demo","account":"personal","workspace":"lab","requests":[{"turn":"0123456789abcdef0123456789abcdef","find":"retention"}]}
+```
+
+Pair `turn` with `find` to search the cleaned text of one message. Results count non-overlapping occurrences in reading order. Page with `offset` and `limit`. Set `substring:true` for fragments. Each row contains the native citation, up to 128 UTF-16 units of context on either side and the half-open match range `matchStart` through `matchEnd`. A miss returns zero rows. Use a separate request to read a whole message.
+
+With exact project, account and workspace, ordinary text searches with up to four matches may append related messages from other conversations. Look for `via` (a literal reference) and `sourceTurn` (the originating hit). Verify dates, roles and actual decisions before citing both messages. Related rows leave the hit count unchanged. Use `links:false` for direct results alone.
+
+The heuristic recognizes ticket identifiers, quoted labels and a small vocabulary of named destinations in visible previews. It looks up at most two terms and returns up to two candidates each, one hop only. Original branch, provider, surface, role and exclusions still apply. Session, positional, ranked, grouped and reply lookups skip expansion. Search other names explicitly if needed. A shared name may refer to unrelated work.
 
 #### Reading past the preview
 

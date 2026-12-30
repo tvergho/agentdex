@@ -765,7 +765,25 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
     pos+=item.text.length;
   }
   assert.equal(combined,full);
-  for (const request of [{turn,find:'query'},{start:1},{turn,start:-1},{turn:'bad'}])
+  const found=(await read([{turn,find:'53 HOURS'}])).results[0];
+  assert.equal(found.total,1);
+  assert.equal(first(found).matchStart,full.indexOf('53 hours'));
+  assert.equal(first(found).matchEnd,full.indexOf('53 hours')+8);
+  assert.equal(first(found).originalMessage,'native0');
+  assert.equal((await read([{turn,find:'3 hours'}])).results[0].total,0);
+  assert.equal((await read([{turn,find:'3 hours',substring:true}])).results[0].total,1);
+  assert.equal((await read([{turn,find:'HIDDEN'}])).results[0].total,0);
+  const chunk=await read([{turn,find:'after',limit:2,offset:1}]);
+  assert.equal(chunk.results[0].total,2120);
+  assert.equal(chunk.results[0].nextOffset,3);
+  assert.equal(first(chunk.results[0]).matchStart,full.indexOf('after')+6);
+  assert((await call([{turn,find:'after'}],{workspace:'invisible'})).isError);
+  const capped=await read(Array.from({length:8},(_,i)=>({turn,start:i*2048})),{maxBytes:32768});
+  assert(Buffer.byteLength(JSON.stringify(capped))<=10240);
+  assert(capped.resume);
+  const more=await resumeCall(capped.resume,{maxBytes:100000});
+  assert(!more.isError && Buffer.byteLength(more.content[0].text)<=10240);
+  for (const request of [{turn,find:'query',start:1},{start:1},{turn,start:-1},{turn:'bad'}])
     assert((await call([request])).isError);
   for (const scope of [{generation:'stale'},{account:'other'},{workspace:'elsewhere'}])
     assert((await call([{turn}],scope)).isError);
@@ -774,4 +792,42 @@ test('recall centers on bounded matches and pages cleaned turns inside the curre
   assert(!JSON.stringify(deniedResume).includes('native0'));
   assert((await call([{cursor}])).isError);
   assert((await call([{turn}])).isError);
+});
+
+test('recall follows named handoffs one hop within active scope', async t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-links-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const env={HOME:home,DEX_PROFILE:home,PATH:process.env.PATH!};
+  const entry=resolve('dist/index.js');
+  const scope={account:'demo',workspace:'lab',project:'app'};
+  const examples=['Move orphan frames to the amber queue. Track CASE-82.',
+    'Amber queue now lives at P7. See STEP-88.', 'CASE-82 approved.', 'STEP-88 internal.',
+    'Amber queue unrelated.'];
+  const sources=examples.map((text,i)=>{
+    const id='session'+i, root=join(home,id+'.jsonl');
+    writeFileSync(root,[{type:'session_meta',payload:{id,cwd:'/demo'}},
+      {type:'response_item',timestamp:'2026-01-01T10:00:00Z',payload:{
+        type:'message',role:i===2?'assistant':'user',id:'key'+i,content:text}}].map(r=>JSON.stringify(r)).join('\n'));
+    return {...scope,key:id,provider:'codex',id,root,approved:true,surface:'cli',cwd:'/demo',
+      workspace:i===4?'other':'lab'};
+  });
+  writeFileSync(join(home,'profile.json'),JSON.stringify({version:1,sources}),{mode:0o600});
+  execFileSync(process.execPath,[entry,'sync'],{env});
+  const {createRecall}=await import('../../src/db/recall');
+  const recall=createRecall(home);
+  const search=async(opts={},filters:object=scope)=>{
+    const page=await recall({...filters,requests:[{find:'orphan frames',...opts}]});
+    const table=page.results[0]!;
+    assert.equal(table.total,1);
+    return table.rows.map(r=>Object.fromEntries(table.columns.map((k,i)=>[k,r[i]])));
+  };
+  const rows=await search();
+  assert.deepEqual(rows.map(r=>r.originalMessage),['key0','key2','key1']);
+  assert.equal(rows[2].sourceTurn,rows[0].turn);
+  assert.equal(rows[2].via,'amber queue');
+  assert.equal((await search({links:false})).length,1);
+  assert.equal((await search({session:'session0'})).length,1);
+  assert.equal((await search({role:'user'})).length,2);
+  assert.equal((await search({exclude:'lives'})).length,2);
+  assert.equal((await search({},{})).length,1);
 });
