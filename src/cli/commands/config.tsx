@@ -1082,7 +1082,7 @@ async function runOpencodeAuth(): Promise<boolean> {
 }
 
 export async function configCommand(): Promise<void> {
-  if (!process.stdin.isTTY) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
     const config = loadConfig();
     console.log('\nDex Configuration:\n');
     console.log(JSON.stringify(config, null, 2));

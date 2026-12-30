@@ -2086,7 +2086,7 @@ export async function statsCommand(options: StatsOptions): Promise<void> {
     return;
   }
 
-  if (options.summary || !process.stdin.isTTY) {
+  if (options.summary || !process.stdin.isTTY || !process.stdout.isTTY) {
     await printSummary(period);
     return;
   }

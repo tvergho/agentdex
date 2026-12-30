@@ -15,26 +15,15 @@ import { conversationRepo } from '../../db/repository';
 import {
   formatRelativeTime,
   formatSourceLabel,
-  formatSourceInfo,
   truncatePath,
-  formatMessageCount,
   formatTokenPair,
-  formatLineCounts,
   getLineCountParts,
 } from '../../utils/format';
 import type { Conversation } from '../../schema/index';
 import { ExportActionMenu, StatusToast } from '../components/index';
 import { useExport } from '../hooks/useExport';
 
-interface ListOptions {
-  limit?: string;
-  source?: string;
-  project?: string;
-  from?: string;
-  to?: string;
-  offset?: string;
-  json?: boolean;
-}
+import type { ListQuery } from './list';
 
 function ConversationRow({
   conversation,
@@ -121,13 +110,7 @@ function ConversationRow({
   );
 }
 
-function ListApp({
-  limit,
-  source,
-}: {
-  limit: number;
-  source?: string;
-}) {
+function ListApp({ options }: { options: ListQuery }) {
   const { exit } = useApp();
   const { width, height } = useScreenSize();
   const [loading, setLoading] = useState(true);
@@ -165,7 +148,7 @@ function ListApp({
     async function loadConversations() {
       try {
         await connect();
-        const { conversations: results } = await conversationRepo.list({ limit, source });
+        const { conversations: results } = await conversationRepo.list(options);
         setConversations(results);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -174,7 +157,7 @@ function ListApp({
       }
     }
     loadConversations();
-  }, [limit, source]);
+  }, [options]);
 
   const headerHeight = 3;
   const footerHeight = 2;
@@ -378,115 +361,8 @@ function ListApp({
   );
 }
 
-async function plainList(limit: number, source?: string): Promise<void> {
-  await connect();
-  const { conversations } = await conversationRepo.list({ limit, source });
-
-  console.log(`\nConversations (${conversations.length}):\n`);
-
-  if (conversations.length === 0) {
-    console.log('No conversations found.');
-    console.log('Run `dex sync` to index your conversations.');
-    return;
-  }
-
-  for (const conv of conversations) {
-    console.log(`${conv.title}`);
-    const sourceInfo = formatSourceInfo(conv.source, conv.model);
-    console.log(`   ${sourceInfo}`);
-    if (conv.workspacePath) {
-      console.log(`   ${conv.workspacePath}`);
-    }
-    const tokenStr = formatTokenPair(
-      conv.totalInputTokens,
-      conv.totalOutputTokens,
-      conv.totalCacheCreationTokens,
-      conv.totalCacheReadTokens
-    );
-    const lineCountStr = formatLineCounts(conv.totalLinesAdded, conv.totalLinesRemoved);
-    const tokenInfo = tokenStr ? ` · ${tokenStr}` : '';
-    const lineInfo = lineCountStr ? ` · ${lineCountStr}` : '';
-    console.log(`   ${formatMessageCount(conv.messageCount)} · ${formatRelativeTime(conv.updatedAt)}${tokenInfo}${lineInfo}`);
-    console.log(`   ID: ${conv.id}`);
-    console.log('');
-  }
-}
-
-// --- JSON Output for MCP/Agent Use ---
-
-interface ListJsonOutput {
-  conversations: Array<{
-    id: string;
-    title: string;
-    project: string;
-    source: string;
-    date: string;
-    message_count: number;
-    estimated_tokens: number;
-  }>;
-  total: number;
-}
-
-async function printJsonList(options: {
-  limit: number;
-  offset: number;
-  source?: string;
-  project?: string;
-  fromDate?: string;
-  toDate?: string;
-}): Promise<void> {
-  await connect();
-  const { conversations, total } = await conversationRepo.list({
-    limit: options.limit,
-    offset: options.offset,
-    source: options.source,
-    project: options.project,
-    fromDate: options.fromDate,
-    toDate: options.toDate,
-  });
-
-  const output: ListJsonOutput = {
-    conversations: conversations.map((conv) => ({
-      id: conv.id,
-      title: conv.title,
-      project: conv.workspacePath || conv.projectName || '',
-      source: conv.source,
-      date: conv.createdAt || conv.updatedAt || '',
-      message_count: conv.messageCount,
-      estimated_tokens:
-        (conv.totalInputTokens || 0) +
-        (conv.totalOutputTokens || 0) +
-        (conv.totalCacheCreationTokens || 0) +
-        (conv.totalCacheReadTokens || 0),
-    })),
-    total,
-  };
-
-  console.log(JSON.stringify(output, null, 2));
-}
-
-export async function listCommand(options: ListOptions): Promise<void> {
-  const limit = parseInt(options.limit ?? '20', 10);
-  const offset = parseInt(options.offset ?? '0', 10);
-
-  if (options.json) {
-    await printJsonList({
-      limit,
-      offset,
-      source: options.source,
-      project: options.project,
-      fromDate: options.from,
-      toDate: options.to,
-    });
-    return;
-  }
-
-  if (!process.stdin.isTTY) {
-    await plainList(limit, options.source);
-    return;
-  }
-
-  const app = withFullScreen(<ListApp limit={limit} source={options.source} />);
+export async function runList(options: ListQuery) {
+  const app = withFullScreen(<ListApp options={options} />);
   await app.start();
   await app.waitUntilExit();
 }

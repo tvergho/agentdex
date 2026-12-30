@@ -2,7 +2,7 @@ import * as lancedb from '@lancedb/lancedb';
 import { getLanceDBPath, getDataDir } from '../utils/config';
 import type { Table } from '@lancedb/lancedb';
 import { Source } from '../schema/index';
-import { existsSync, writeFileSync, unlinkSync, readFileSync, rmSync, readdirSync } from 'fs';
+import { existsSync, writeFileSync, unlinkSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 let db: lancedb.Connection | null = null;
@@ -231,11 +231,7 @@ let billingEventsTable: Table | null = null;
 
 /**
  * Check if the database can be connected to with a timeout.
- * Returns true if connection succeeds, false if it times out or fails.
- *
- * IMPORTANT: This function stores the test connection in the module-level `db` variable
- * so it can be reused by the main connect() function. This avoids the issue of having
- * two connections to the same embedded database, which can cause lock contention.
+ * Reuse the open connection on success to avoid lock contention.
  */
 async function preflightDatabaseCheck(dbPath: string, timeoutMs = 5000): Promise<{ ok: boolean; error?: string; connection?: lancedb.Connection }> {
   // Simple timeout-based check - try to connect directly with a timeout
@@ -272,208 +268,26 @@ async function preflightDatabaseCheck(dbPath: string, timeoutMs = 5000): Promise
   });
 }
 
-/**
- * Clean up stale application lock files.
- * These locks are used to prevent concurrent sync operations.
- */
-function cleanupStaleAppLocks(): void {
-  const dataDir = getDataDir();
-  const lockFiles = ['sync.lock'];
-
-  for (const lockFile of lockFiles) {
-    const lockPath = join(dataDir, lockFile);
-    if (existsSync(lockPath)) {
-      try {
-        const lockData = JSON.parse(readFileSync(lockPath, 'utf-8')) as { pid: number; startedAt: number };
-        // Check if process is still running
-        try {
-          process.kill(lockData.pid, 0);
-          // Process is running, leave lock alone
-        } catch {
-          // Process is dead, remove stale lock
-          console.error(`[db] Removing stale ${lockFile} (pid ${lockData.pid} no longer running)`);
-          unlinkSync(lockPath);
-        }
-      } catch {
-        // Corrupted lock file, remove it
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // Ignore
-        }
-      }
-    }
-  }
-}
-
-/**
- * Clean up potential lock/stale state from LanceDB.
- * This removes transaction logs that might be causing hangs.
- */
-function cleanupStaleLanceDBState(dbPath: string): void {
-  if (!existsSync(dbPath)) return;
-
-  try {
-    const entries = readdirSync(dbPath);
-    for (const entry of entries) {
-      if (entry.endsWith('.lance')) {
-        const tablePath = join(dbPath, entry);
-        const transactionsPath = join(tablePath, '_transactions');
-
-        // Check for very old or many transaction files that might indicate issues
-        if (existsSync(transactionsPath)) {
-          try {
-            const txFiles = readdirSync(transactionsPath);
-            // If there are a huge number of transaction files, something is wrong
-            if (txFiles.length > 100) {
-              console.error(`[db] Cleaning up ${txFiles.length} stale transaction files in ${entry}...`);
-              // Don't delete, just log for now - LanceDB should handle cleanup
-            }
-          } catch {
-            // Ignore
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore cleanup errors
-  }
-}
-
-/**
- * Safely connect to LanceDB with timeout protection.
- * If the database is corrupted and hangs, this will timeout and allow recovery.
- */
-async function safeConnect(dbPath: string, timeoutMs = 10000): Promise<lancedb.Connection> {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Timeout connecting to LanceDB at "${dbPath}" - database may be corrupted`));
-    }, timeoutMs);
-
-    lancedb.connect(dbPath)
-      .then((connection) => {
-        clearTimeout(timeout);
-        resolve(connection);
-      })
-      .catch((err) => {
-        clearTimeout(timeout);
-        reject(err);
-      });
-  });
-}
-
+// Connection failures and incompatible schemas do not prove that data is corrupt.
+// Never delete an existing index to recover from a read or a timeout.
 export async function connect(): Promise<lancedb.Connection> {
   if (db) return db;
-
   const dbPath = getLanceDBPath();
-  console.error('[db] Connecting to LanceDB at', dbPath);
-
-  // Set up a watchdog timer that will force-exit if connection takes too long
-  // This catches cases where LanceDB hangs in native code (no JS error possible)
-  const WATCHDOG_TIMEOUT_MS = 30000; // 30 seconds max for entire connection process
   const watchdog = setTimeout(() => {
-    console.error('[db] FATAL: Connection watchdog timeout exceeded. LanceDB may be locked or corrupted.');
-    console.error('[db] Try running: rm -rf ~/.dex/lancedb && dex sync --force');
+    console.error('[db] Timed out opening the index. Close other writers and retry. Back up the index before repair.');
     process.exit(1);
-  }, WATCHDOG_TIMEOUT_MS);
-
+  }, 30000);
   try {
-    // Step 0: Clean up any stale application locks from crashed processes
-    cleanupStaleAppLocks();
-
-    // Step 1: Preflight check - this also creates the connection we'll reuse
-    // This catches cases where LanceDB hangs due to locks or corruption
-    const preflight = await preflightDatabaseCheck(dbPath);
-    if (!preflight.ok) {
-      // Only log on failure - successful preflight is silent
-      console.error(`[db] Preflight check failed: ${preflight.error}`);
-      console.error('[db] Attempting recovery...');
-
-      // Clean up stale state first
-      cleanupStaleLanceDBState(dbPath);
-
-      // Try dropping all tables
-      if (existsSync(dbPath)) {
-        const entries = readdirSync(dbPath);
-        for (const entry of entries) {
-          if (entry.endsWith('.lance')) {
-            const tablePath = join(dbPath, entry);
-            console.error(`[db] Removing potentially corrupted table: ${entry}`);
-            try {
-              rmSync(tablePath, { recursive: true, force: true });
-            } catch {
-              // Ignore
-            }
-          }
-        }
-      }
-
-      // Try preflight again after cleanup - this will create a fresh connection
-      const retryPreflight = await preflightDatabaseCheck(dbPath);
-      if (!retryPreflight.ok) {
-        console.error('[db] Recovery failed. Full database reset required...');
-        try {
-          rmSync(dbPath, { recursive: true, force: true });
-        } catch {
-          // Ignore
-        }
-        // After full reset, create a fresh connection
-        db = await safeConnect(dbPath);
-        console.error('[db] Database reset complete. Run "dex sync --force" to rebuild data.');
-      } else {
-        // Reuse the connection from successful retry preflight
-        db = retryPreflight.connection!;
-      }
-    } else {
-      // Reuse the connection from successful preflight (avoid double connection)
-      db = preflight.connection!;
-    }
-
-    // If we still don't have a connection, try one more time
-    if (!db) {
-      try {
-        db = await safeConnect(dbPath);
-      } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        console.error(`[db] Connection issue: ${errorMsg}`);
-
-        // Last resort: Full reset
-        console.error('[db] Connection failed after preflight. Resetting database...');
-        try {
-          rmSync(dbPath, { recursive: true, force: true });
-        } catch {
-          // Ignore
-        }
-        db = await lancedb.connect(dbPath);
-        console.error('[db] Database reset complete. Run "dex sync --force" to rebuild data.');
-      }
-    }
-
-    console.error('[db] LanceDB connected, ensuring tables...');
-
-    try {
-      await ensureTables();
-    } catch (error) {
-      // If table initialization fails due to corruption, try to recover
-      if (isCorruptedDatabaseError(error)) {
-        const tableName = extractCorruptedTableName(error);
-        console.error(`[db] Detected corrupted table${tableName ? ` "${tableName}"` : ''}, attempting recovery...`);
-
-        // Drop corrupted tables and recreate
-        await recoverFromCorruption(tableName);
-
-        // Retry table initialization
-        await ensureTables();
-        console.error('[db] Recovery successful. Run "dex sync --force" to rebuild data.');
-      } else {
-        throw error;
-      }
-    }
-    console.error('[db] Tables ready');
-
+    const check = await preflightDatabaseCheck(dbPath);
+    if (!check.ok || !check.connection)
+      throw Error('Cannot open index: ' + check.error + '. Close other writers and retry. Back up the index before repair.');
+    db = check.connection;
+    await ensureTables();
     return db;
+  } catch (error) {
+    resetConnection();
+    throw error;
   } finally {
-    // Always clear the watchdog timer
     clearTimeout(watchdog);
   }
 }
@@ -572,7 +386,7 @@ async function safeOpenTable(tableName: string, timeoutMs = 10000): Promise<Tabl
 
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
-      reject(new Error(`Timeout opening table "${tableName}" - table may be corrupted. Not found: ~/.dex/lancedb/${tableName}.lance`));
+      reject(new Error(`Timeout opening table "${tableName}". Close other writers and retry.`));
     }, timeoutMs);
 
     db!.openTable(tableName)
@@ -587,27 +401,12 @@ async function safeOpenTable(tableName: string, timeoutMs = 10000): Promise<Tabl
   });
 }
 
-/**
- * Validate that an existing table has all expected columns.
- * If columns are missing (schema was updated since table creation), drop the table
- * so it can be recreated with the correct schema.
- * Returns true if the table is valid, false if it was dropped and needs recreation.
- */
-async function validateTableSchema(tableName: string, table: Table, expectedColumns: string[]): Promise<boolean> {
-  try {
-    const schema = await table.schema();
-    const existingColumns = new Set(schema.fields.map(f => f.name));
-    const missingColumns = expectedColumns.filter(col => !existingColumns.has(col));
-    if (missingColumns.length > 0) {
-      console.error(`[db] Table "${tableName}" is missing columns: ${missingColumns.join(', ')}. Recreating table...`);
-      await db!.dropTable(tableName);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error(`[db] Failed to validate schema for "${tableName}": ${err instanceof Error ? err.message : err}`);
-    return true;
-  }
+async function assertTableSchema(name: string, table: Table, expected: string[]) {
+  const schema = await table.schema();
+  const existing = new Set(schema.fields.map(field => field.name));
+  const missing = expected.filter(column => !existing.has(column));
+  if (missing.length)
+    throw Error(`Incompatible index. Table "${name}" is missing ${missing.join(', ')}. Back up the index before rebuilding in a new DEX_DATA_DIR.`);
 }
 
 async function ensureTables(): Promise<void> {
@@ -625,13 +424,10 @@ async function ensureTables(): Promise<void> {
     'total_lines_added', 'total_lines_removed', 'compact_count',
     'git_branch', 'git_commit_hash', 'git_repository_url',
   ];
-  let needsCreateConversations = !existingTables.includes('conversations');
+  const needsCreateConversations = !existingTables.includes('conversations');
   if (!needsCreateConversations) {
     conversationsTable = await safeOpenTable('conversations');
-    if (!await validateTableSchema('conversations', conversationsTable, conversationColumns)) {
-      needsCreateConversations = true;
-      conversationsTable = null;
-    }
+    await assertTableSchema('conversations', conversationsTable, conversationColumns);
   }
   if (needsCreateConversations) {
     conversationsTable = await db.createTable('conversations', [
@@ -677,13 +473,10 @@ async function ensureTables(): Promise<void> {
     'cache_creation_tokens', 'cache_read_tokens', 'total_lines_added', 'total_lines_removed',
     'is_compact_summary', 'git_snapshot',
   ];
-  let needsCreateMessages = !existingTables.includes('messages');
+  const needsCreateMessages = !existingTables.includes('messages');
   if (!needsCreateMessages) {
     messagesTable = await safeOpenTable('messages');
-    if (!await validateTableSchema('messages', messagesTable, messageColumns)) {
-      needsCreateMessages = true;
-      messagesTable = null;
-    }
+    await assertTableSchema('messages', messagesTable, messageColumns);
   }
   if (needsCreateMessages) {
     messagesTable = await db.createTable('messages', [
@@ -711,13 +504,10 @@ async function ensureTables(): Promise<void> {
 
   // Tool calls table
   const toolCallColumns = ['id', 'message_id', 'conversation_id', 'type', 'input', 'output', 'file_path'];
-  let needsCreateToolCalls = !existingTables.includes('tool_calls');
+  const needsCreateToolCalls = !existingTables.includes('tool_calls');
   if (!needsCreateToolCalls) {
     toolCallsTable = await safeOpenTable('tool_calls');
-    if (!await validateTableSchema('tool_calls', toolCallsTable, toolCallColumns)) {
-      needsCreateToolCalls = true;
-      toolCallsTable = null;
-    }
+    await assertTableSchema('tool_calls', toolCallsTable, toolCallColumns);
   }
   if (needsCreateToolCalls) {
     toolCallsTable = await db.createTable('tool_calls', [
@@ -736,13 +526,10 @@ async function ensureTables(): Promise<void> {
 
   // Sync state table
   const syncStateColumns = ['source', 'workspace_path', 'db_path', 'last_synced_at', 'last_mtime'];
-  let needsCreateSyncState = !existingTables.includes('sync_state');
+  const needsCreateSyncState = !existingTables.includes('sync_state');
   if (!needsCreateSyncState) {
     syncStateTable = await safeOpenTable('sync_state');
-    if (!await validateTableSchema('sync_state', syncStateTable, syncStateColumns)) {
-      needsCreateSyncState = true;
-      syncStateTable = null;
-    }
+    await assertTableSchema('sync_state', syncStateTable, syncStateColumns);
   }
   if (needsCreateSyncState) {
     syncStateTable = await db.createTable('sync_state', [
@@ -759,13 +546,10 @@ async function ensureTables(): Promise<void> {
 
   // Conversation files table
   const convFilesColumns = ['id', 'conversation_id', 'file_path', 'role'];
-  let needsCreateConvFiles = !existingTables.includes('conversation_files');
+  const needsCreateConvFiles = !existingTables.includes('conversation_files');
   if (!needsCreateConvFiles) {
     filesTable = await safeOpenTable('conversation_files');
-    if (!await validateTableSchema('conversation_files', filesTable, convFilesColumns)) {
-      needsCreateConvFiles = true;
-      filesTable = null;
-    }
+    await assertTableSchema('conversation_files', filesTable, convFilesColumns);
   }
   if (needsCreateConvFiles) {
     filesTable = await db.createTable('conversation_files', [
@@ -781,13 +565,10 @@ async function ensureTables(): Promise<void> {
 
   // Message files table (per-message file associations)
   const msgFilesColumns = ['id', 'message_id', 'conversation_id', 'file_path', 'role'];
-  let needsCreateMsgFiles = !existingTables.includes('message_files');
+  const needsCreateMsgFiles = !existingTables.includes('message_files');
   if (!needsCreateMsgFiles) {
     messageFilesTable = await safeOpenTable('message_files');
-    if (!await validateTableSchema('message_files', messageFilesTable, msgFilesColumns)) {
-      needsCreateMsgFiles = true;
-      messageFilesTable = null;
-    }
+    await assertTableSchema('message_files', messageFilesTable, msgFilesColumns);
   }
   if (needsCreateMsgFiles) {
     messageFilesTable = await db.createTable('message_files', [
@@ -807,13 +588,10 @@ async function ensureTables(): Promise<void> {
     'id', 'message_id', 'conversation_id', 'file_path', 'edit_type',
     'lines_added', 'lines_removed', 'start_line', 'end_line', 'new_content',
   ];
-  let needsCreateFileEdits = !existingTables.includes('file_edits');
+  const needsCreateFileEdits = !existingTables.includes('file_edits');
   if (!needsCreateFileEdits) {
     fileEditsTable = await safeOpenTable('file_edits');
-    if (!await validateTableSchema('file_edits', fileEditsTable, fileEditsColumns)) {
-      needsCreateFileEdits = true;
-      fileEditsTable = null;
-    }
+    await assertTableSchema('file_edits', fileEditsTable, fileEditsColumns);
   }
   if (needsCreateFileEdits) {
     fileEditsTable = await db.createTable('file_edits', [
@@ -838,13 +616,10 @@ async function ensureTables(): Promise<void> {
     'id', 'conversation_id', 'timestamp', 'model', 'kind',
     'input_tokens', 'output_tokens', 'cache_read_tokens', 'total_tokens', 'cost', 'csv_source',
   ];
-  let needsCreateBilling = !existingTables.includes('billing_events');
+  const needsCreateBilling = !existingTables.includes('billing_events');
   if (!needsCreateBilling) {
     billingEventsTable = await safeOpenTable('billing_events');
-    if (!await validateTableSchema('billing_events', billingEventsTable, billingColumns)) {
-      needsCreateBilling = true;
-      billingEventsTable = null;
-    }
+    await assertTableSchema('billing_events', billingEventsTable, billingColumns);
   }
   if (needsCreateBilling) {
     billingEventsTable = await db.createTable('billing_events', [
@@ -1033,47 +808,4 @@ export async function cleanupOldVersions(): Promise<{ bytesRemoved: number; vers
   }
 
   return { bytesRemoved: totalBytesRemoved, versionsRemoved: totalVersionsRemoved };
-}
-
-/**
- * Recover from database corruption by dropping and recreating corrupted tables.
- * If tableName is provided, only that table is dropped. Otherwise, all tables are dropped.
- */
-async function recoverFromCorruption(tableName: string | null): Promise<void> {
-  if (!db) return;
-
-  const allTables = ['conversations', 'messages', 'tool_calls', 'sync_state', 'conversation_files', 'message_files', 'file_edits', 'billing_events'];
-  const tablesToDrop = tableName ? [tableName] : allTables;
-
-  const existingTables = await db.tableNames();
-
-  for (const table of tablesToDrop) {
-    if (existingTables.includes(table)) {
-      try {
-        console.error(`[db] Dropping corrupted table "${table}"...`);
-        await db.dropTable(table);
-      } catch (dropError) {
-        // If drop fails, try to force remove the table directory
-        console.error(`[db] Standard drop failed for "${table}", attempting force cleanup...`);
-        const tablePath = join(getLanceDBPath(), `${table}.lance`);
-        try {
-          const { rmSync } = await import('fs');
-          rmSync(tablePath, { recursive: true, force: true });
-          console.error(`[db] Force removed "${table}" directory`);
-        } catch {
-          console.error(`[db] Could not remove "${table}" - manual cleanup may be needed`);
-        }
-      }
-    }
-  }
-
-  // Clear cached table references
-  conversationsTable = null;
-  messagesTable = null;
-  toolCallsTable = null;
-  syncStateTable = null;
-  filesTable = null;
-  messageFilesTable = null;
-  fileEditsTable = null;
-  billingEventsTable = null;
 }

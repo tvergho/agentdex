@@ -9,14 +9,16 @@
  * - Tab to toggle recent conversations
  * - Enter with empty query shows recent
  * - Escape to go back
- * - q to quit
+ * - Ctrl+C to quit, or q from the list
  */
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import cliTruncate from 'cli-truncate';
 import { Box, Text, useInput, useApp } from 'ink';
 import { withFullScreen, useScreenSize } from 'fullscreen-ink';
-import { connect, getMessagesTable } from '../../db/index';
-import { conversationRepo, search, searchByFilePath, getFileMatchesForConversations } from '../../db/repository';
+import { connect } from '../../db/index';
+import { findResults } from './find';
+import { conversationRepo } from '../../db/repository';
 import { spawnDexCommand } from '../../utils/spawn';
 import { quickNeedsSync } from '../../utils/sync-cache';
 
@@ -58,7 +60,7 @@ function getCountInBackground(): Promise<number> {
       resolved = true;
       child.kill();
       resolve(0);
-    }, 5000);
+    }, 5000).unref();
   });
 }
 
@@ -140,7 +142,7 @@ function getMessageCountInBackground(): Promise<number> {
       resolved = true;
       child.kill();
       resolve(0);
-    }, 5000);
+    }, 5000).unref();
   });
 }
 
@@ -161,7 +163,7 @@ interface FirstLoadSyncProgress {
 // Run sync synchronously (blocking) - used only for first load
 function runSyncBlocking(
   onProgress: (progress: FirstLoadSyncProgress) => void
-): Promise<{ newCount: number } | null> {
+): Promise<boolean> {
   return new Promise((resolve) => {
     const progress: FirstLoadSyncProgress = {
       phase: 'detecting',
@@ -244,9 +246,7 @@ function runSyncBlocking(
       if (code === 0) {
         progress.phase = 'done';
         onProgress({ ...progress });
-        getCountInBackground().then((newCount) => {
-          resolve({ newCount });
-        });
+        resolve(true);
       } else {
         // Extract meaningful error from stderr
         const errorLine = stderr.split('\n').find(line => line.includes('Error') || line.includes('error')) || stderr.trim();
@@ -254,7 +254,7 @@ function runSyncBlocking(
         progress.phase = 'error';
         progress.errorMessage = errorMsg;
         onProgress({ ...progress });
-        resolve(null);
+        resolve(false);
       }
     });
 
@@ -262,7 +262,7 @@ function runSyncBlocking(
       progress.phase = 'error';
       progress.errorMessage = err.message;
       onProgress({ ...progress });
-      resolve(null);
+      resolve(false);
     });
   });
 }
@@ -272,7 +272,6 @@ import {
   MatchesView,
   ConversationView,
   MessageDetailView,
-  SelectionIndicator,
   SourceBadge,
   ExportActionMenu,
   StatusToast,
@@ -300,12 +299,20 @@ type UnifiedViewMode = 'home' | 'stats' | NavigationViewMode;
 
 // Help overlay component
 function HelpOverlay({ width, height }: { width: number; height: number }) {
+  if (width < 54 || height < 22) return (
+    <Box width={width} flexDirection="column">
+      <Text color="cyan" bold>Search filters</Text>
+      <Text wrap="truncate">source:codex model:opus</Text>
+      <Text wrap="truncate">file:auth.ts fix bug</Text>
+      <Text dimColor wrap="truncate">Any key to close</Text>
+    </Box>
+  );
   const menuWidth = Math.min(50, width - 4);
   const innerWidth = menuWidth - 2;
 
   // Center the menu
   const leftPadding = Math.floor((width - menuWidth) / 2);
-  const topPadding = Math.floor((height - 12) / 2);
+  const topPadding = Math.floor((height - 20) / 2);
 
   // Build each row with solid background (similar to ExportActionMenu)
   const buildRow = (content: string, bgColor: string = 'gray', fgColor: string = 'white') => {
@@ -414,14 +421,14 @@ function FirstLoadScreen({
 
   const showCounts = progress.conversationsIndexed > 0 || progress.conversationsSkipped > 0 || progress.messagesIndexed > 0;
 
+  if (height < 20 || width < 64) return (
+    <Box width={width} height={height} flexDirection="column" paddingTop={Math.max(0, Math.floor((height - 4) / 2))}>
+      {height >= 6 && <Text bold color="cyan">AgentDex</Text>}
+      <Text wrap="truncate">{getPhaseText()}</Text>
+    </Box>
+  );
   return (
-    <Box
-      width={width}
-      height={height}
-      flexDirection="column"
-      alignItems="center"
-      justifyContent="center"
-    >
+    <Box width={width} height={height} flexDirection="column" alignItems="center" paddingTop={Math.max(0, Math.floor((height - 18) / 2))}>
       <Box flexDirection="column" alignItems="center" marginBottom={2}>
         {logoLines.map((line, i) => (
           <Text key={i} color="cyan" bold>{line}</Text>
@@ -559,6 +566,7 @@ function HomeScreen({
       case 'syncing':
         return <Text color="cyan">⟳ Syncing...</Text>;
       case 'done':
+        if (conversationCount === 0) return <Text color="yellow">No supported conversations found</Text>;
         return syncStatus.newConversations && syncStatus.newConversations > 0
           ? <Text color="green">✓ {syncStatus.newConversations} new</Text>
           : <Text color="green">✓ Synced</Text>;
@@ -572,14 +580,20 @@ function HomeScreen({
     }
   };
 
+  if (height < 20 || width < 64) return (
+    <Box width={width} height={height} flexDirection="column" paddingTop={Math.max(0, Math.floor((height - 4) / 2))}>
+      {height >= 6 && <Text bold color="cyan">AgentDex</Text>}
+      <Box flexShrink={0}>
+        <Text color="cyan">› </Text>
+        <Text>{cliTruncate(searchQuery, Math.max(1, width - 3), { position: 'start' })}</Text>
+        <Text inverse> </Text>
+      </Box>
+      {height >= 4 && getStatusIndicator()}
+      {height >= 3 && <Text dimColor wrap="truncate">↵ search · Tab recent · ? help · ^C quit</Text>}
+    </Box>
+  );
   return (
-    <Box
-      width={width}
-      height={height}
-      flexDirection="column"
-      alignItems="center"
-      justifyContent="center"
-    >
+    <Box width={width} height={height} flexDirection="column" alignItems="center" paddingTop={Math.max(0, Math.floor((height - 18) / 2))}>
       <Box flexDirection="column" alignItems="center" marginBottom={2}>
         {logoLines.map((line, i) => (
           <Text key={i} color="cyan" bold>{line}</Text>
@@ -591,9 +605,10 @@ function HomeScreen({
         <Box><Text color="gray">╭{'─'.repeat(boxWidth - 2)}╮</Text></Box>
         <Box>
           <Text color="gray">│ </Text>
-          <Text color="white">{searchQuery}</Text>
-          <Text color="cyan" inverse> </Text>
-          <Text>{' '.repeat(Math.max(0, innerWidth - searchQuery.length - 1))}</Text>
+          <Box width={innerWidth}>
+            <Text>{cliTruncate(searchQuery, innerWidth - 1, { position: 'start' })}</Text>
+            <Text color="cyan" inverse> </Text>
+          </Box>
           <Text color="gray"> │</Text>
         </Box>
         <Box><Text color="gray">╰{'─'.repeat(boxWidth - 2)}╯</Text></Box>
@@ -610,10 +625,34 @@ function HomeScreen({
           <Text color="gray"> recent · </Text>
           <Text color="white" bold>^s</Text>
           <Text color="gray"> stats · </Text>
-          <Text color="white" bold>q</Text>
+          <Text color="white" bold>^C</Text>
           <Text color="gray"> quit</Text>
         </Box>
       </Box>
+    </Box>
+  );
+}
+
+// In short terminals give the selected item the entire preview area.
+function CompactSelection({ item, index, count, view, message, match, height }: {
+  item?: ConversationResult;
+  index: number;
+  count: number;
+  view: string;
+  message?: { role: string; content: string };
+  match: number;
+  height: number;
+}) {
+  if (!item) return null;
+  const hit = view === 'matches' ? item.matches[match] : item.bestMatch;
+  const preview = view === 'conversation' ? message : hit;
+  return (
+    <Box height={height} flexDirection="column" overflow="hidden">
+      <Text bold wrap="truncate">{index + 1}/{count} · {item.conversation.title}</Text>
+      <Text dimColor wrap="truncate">{item.conversation.source} · {item.conversation.workspacePath}</Text>
+      {view === 'matches' && <Text color="cyan">Match {match + 1}/{item.matches.length}</Text>}
+      <Text>{preview?.content ? preview.role + ' · ' : ''}
+        {view === 'conversation' ? message?.content : hit?.snippet || item.conversation.subtitle}</Text>
     </Box>
   );
 }
@@ -666,10 +705,11 @@ function UnifiedApp() {
   const [unifiedViewMode, setUnifiedViewMode] = useState<UnifiedViewMode>('home');
 
   // Layout calculations
-  const headerHeight = 3;
-  const footerHeight = 2;
+  const compact = height < 17 || width < 64;
+  const headerHeight = compact ? 1 : 3;
+  const footerHeight = compact ? 1 : 2;
   const rowHeight = 5; // 3 content rows + marginBottom=2
-  const availableHeight = height - headerHeight - footerHeight;
+  const availableHeight = Math.max(1, height - headerHeight - footerHeight);
   const visibleCount = Math.max(1, Math.floor(availableHeight / rowHeight));
 
   // Convert data to display items
@@ -781,59 +821,31 @@ function UnifiedApp() {
     if (initStartedRef.current) return;
     initStartedRef.current = true;
 
-    // Check message count to detect first load
-    getMessageCountInBackground().then(async (messageCount) => {
-      if (messageCount === 0) {
-        // First load - run blocking sync
-        setIsFirstLoad(true);
-
-        const result = await runSyncBlocking((progress) => {
-          setFirstLoadProgress(progress);
-        });
-
-        // First sync complete (or failed) - connect to DB and show UI
-        // Even if sync failed, we should still show the UI so user can retry
-        try {
-          await connect();
-          setDbReady(true);
-          const count = await conversationRepo.count();
-          setConversationCount(result?.newCount ?? count);
-          setFirstLoadComplete(true);
-          setSyncStatus({ phase: 'done', newConversations: result?.newCount ?? count });
-        } catch (err) {
-          // DB connection failed - still show UI
-          setFirstLoadComplete(true);
-          setSyncStatus({ phase: 'error', message: err instanceof Error ? err.message : 'DB connection failed' });
-        }
-      } else {
-        // Not first load - show UI immediately and sync in background
-        setIsFirstLoad(false);
-        setFirstLoadComplete(true);
-
-        // Get conversation count for display
-        getCountInBackground().then((count) => {
-          setConversationCount(count);
-        });
-
-        // Start DB connection so it's ready when user navigates
-        dbReadyPromiseRef.current = (async () => {
-          await connect();
-          setDbReady(true);
-          const count = await conversationRepo.count();
-          setConversationCount(count);
-          startBackgroundSync();
-        })();
-      }
-    });
+    // Share one readiness barrier with Enter and Tab. Opening Lance tables before
+    // first sync finishes would pin the empty snapshot in this process.
+    dbReadyPromiseRef.current = (async () => {
+      const initial = quickNeedsSync() && await getMessageCountInBackground() === 0;
+      setIsFirstLoad(initial);
+      const synced = !initial || await runSyncBlocking(setFirstLoadProgress);
+      await connect();
+      const count = await conversationRepo.count();
+      setConversationCount(count);
+      setDbReady(true);
+      if (!synced) setSyncStatus({ phase: 'error', message: 'Sync failed. Run dex sync for details.' });
+      else if (initial) setSyncStatus({ phase: 'done', newConversations: count });
+      else startBackgroundSync();
+    })().catch(err => {
+      setSyncStatus({ phase: 'error', message: err instanceof Error ? err.message : 'Cannot open index' });
+      dbReadyPromiseRef.current = null;
+    }).finally(() => setFirstLoadComplete(true));
   }, [startBackgroundSync]);
 
   // Wait for DB to be ready (returns immediately if already connected)
   const ensureDbReady = useCallback(async () => {
     if (dbReady) return;
     // Wait for the existing connection promise instead of starting a new one
-    if (dbReadyPromiseRef.current) {
-      await dbReadyPromiseRef.current;
-    }
+    await dbReadyPromiseRef.current;
+    if (!dbReadyPromiseRef.current) throw Error('Cannot open the index. Run dex status for details.');
   }, [dbReady]);
 
   // Load conversations when entering list view (DB should already be ready from goToList)
@@ -889,102 +901,8 @@ function UnifiedApp() {
 
       const { source, model, file, textQuery } = parseFilters(query);
 
-      // Helper to filter results by source/model
-      const applyFilters = <T extends { conversation: { source: string; model?: string | null } }>(results: T[]): T[] => {
-        let filtered = results;
-        if (source) {
-          filtered = filtered.filter((r) => r.conversation.source === source);
-        }
-        if (model) {
-          const modelLower = model.toLowerCase();
-          filtered = filtered.filter((r) =>
-            r.conversation.model?.toLowerCase().includes(modelLower)
-          );
-        }
-        return filtered;
-      };
-
-      if (file && !textQuery) {
-        // File-only search
-        const fileResults = await searchByFilePath(file, 50);
-        const convIdToMatches = new Map<string, typeof fileResults>();
-        for (const match of fileResults) {
-          const existing = convIdToMatches.get(match.conversationId) ?? [];
-          existing.push(match);
-          convIdToMatches.set(match.conversationId, existing);
-        }
-
-        const conversations = await Promise.all(
-          Array.from(convIdToMatches.keys()).map((id) => conversationRepo.findById(id))
-        );
-
-        const results = applyFilters(conversations
-          .filter((conv): conv is NonNullable<typeof conv> => conv !== null)
-          .map((conv) => {
-            const matches = convIdToMatches.get(conv.id) ?? [];
-            const fileScore = matches.reduce((sum, m) => sum + m.score, 0);
-            return {
-              conversation: conv,
-              matches: [],
-              bestMatch: {
-                messageId: '',
-                conversationId: conv.id,
-                role: 'user' as const,
-                content: '',
-                snippet: `${matches.length} file(s) matching "${file}"`,
-                highlightRanges: [] as [number, number][],
-                score: fileScore,
-                messageIndex: 0,
-              },
-              totalMatches: matches.length,
-            };
-          })
-          .sort((a, b) => b.bestMatch.score - a.bestMatch.score));
-
-        setSearchResults({
-          query: file,
-          results,
-          totalConversations: results.length,
-          totalMessages: 0,
-          searchTimeMs: 0,
-        });
-      } else if (file && textQuery) {
-        // Combined text + file search
-        const result = await search(textQuery, 100);
-        const convIds = new Set(result.results.map((r) => r.conversation.id));
-        const fileMatchMap = await getFileMatchesForConversations(convIds, file);
-
-        const filteredResults = applyFilters(result.results
-          .filter((r) => (fileMatchMap.get(r.conversation.id) ?? []).length > 0)
-          .map((r) => {
-            const matches = fileMatchMap.get(r.conversation.id) ?? [];
-            const fileBoost = matches.reduce((sum, m) => sum + m.score * 0.5, 0);
-            return {
-              ...r,
-              bestMatch: { ...r.bestMatch, score: r.bestMatch.score + fileBoost },
-            };
-          })
-          .sort((a, b) => b.bestMatch.score - a.bestMatch.score))
-          .slice(0, 50);
-
-        setSearchResults({
-          ...result,
-          results: filteredResults,
-          totalConversations: filteredResults.length,
-        });
-      } else if (textQuery) {
-        // Text search (filters applied after)
-        const results = await search(textQuery, 50);
-        const filteredResults = applyFilters(results.results);
-        results.results = filteredResults;
-        results.totalConversations = filteredResults.length;
-        setSearchResults(results);
-      } else if (source || model) {
-        // Filter-only query (no text search)
-        const { conversations: convs } = await conversationRepo.list({ source, model });
-        setConversations(convs);
-        setSearchResults(null); // Clear search results to show filtered list
-      }
+      const { response } = await findResults(textQuery, { file, source, model, limit: '50' });
+      setSearchResults(response);
 
       setUnifiedViewMode('list');
       navActions.setSelectedIndex(0);
@@ -1000,7 +918,12 @@ function UnifiedApp() {
 
   // Go to list view
   const goToList = useCallback(async () => {
-    await ensureDbReady();
+    try {
+      await ensureDbReady();
+    } catch (error) {
+      setSearchError((error as Error).message);
+      return;
+    }
     setUnifiedViewMode('list');
     navActions.setViewMode('list');
     navActions.setSelectedIndex(0);
@@ -1038,21 +961,20 @@ function UnifiedApp() {
       return;
     }
 
-    // Quit from home/list (but not from deeper views)
-    if (input === 'q' && (unifiedViewMode === 'home' || unifiedViewMode === 'list')) {
+    // Quit from the list (but not from deeper views)
+    if (input === 'q' && unifiedViewMode === 'list') {
       exit();
-      // Force exit after short delay to avoid hanging on open connections
-      setTimeout(() => process.exit(0), 100);
       return;
     }
 
     // Home view input handling
     if (unifiedViewMode === 'home') {
       if (key.escape) {
-        if (searchQuery) setSearchQuery('');
+        setSearchQuery('');
+        setSearchError(null);
         return;
       }
-      if (input === '?') {
+      if (input === '?' && !searchQuery) {
         setShowHelp(true);
         return;
       }
@@ -1069,7 +991,7 @@ function UnifiedApp() {
         return;
       }
       if (key.backspace || key.delete) {
-        setSearchQuery((q) => q.slice(0, -1));
+        setSearchQuery((q) => Array.from(q).slice(0, -1).join(''));
         setSearchError(null); // Clear error when typing
         return;
       }
@@ -1077,8 +999,25 @@ function UnifiedApp() {
         setUnifiedViewMode('stats');
         return;
       }
-      if (input && input.length === 1 && !key.ctrl && !key.meta) {
-        setSearchQuery((q) => q + input);
+      if (key.ctrl && input === 'u') {
+        setSearchQuery('');
+        setSearchError(null);
+        return;
+      }
+      // Ink removes the leading Escape from a bracketed paste.
+      const paste = input.startsWith('[200~');
+      if (input && !key.ctrl && (!key.meta || paste)) {
+        const submit = !paste && /[\r\n]$/.test(input);
+        const text = input.replace(/^\[200~/, '').replace(/\u001b\[201~$/, '')
+          .replace(/[\r\n\t]+/g, ' ').replace(/[\p{Cc}]/gu, '');
+        if (submit) {
+          const query = (searchQuery + text).trim();
+          setSearchQuery(query);
+          if (query) executeSearch(query);
+          else goToList();
+          return;
+        }
+        setSearchQuery((q) => q + text);
         setSearchError(null); // Clear error when typing
         return;
       }
@@ -1135,7 +1074,7 @@ function UnifiedApp() {
   if (unifiedViewMode === 'home') {
     return (
       <Box width={width} height={height}>
-        <HomeScreen
+        {(!showHelp || (width >= 54 && height >= 22)) && <HomeScreen
           width={width}
           height={height}
           searchQuery={searchQuery}
@@ -1143,7 +1082,7 @@ function UnifiedApp() {
           conversationCount={conversationCount}
           isSearching={isSearching}
           searchError={searchError}
-        />
+        />}
         {showHelp && <HelpOverlay width={width} height={height} />}
       </Box>
     );
@@ -1163,14 +1102,17 @@ function UnifiedApp() {
 
   return (
     <Box width={width} height={height} flexDirection="column">
-      {/* Header */}
-      <Box flexDirection="column" marginBottom={1}>
+      {compact ? (
+        <Text bold color="cyan" wrap="truncate">
+          {searchResults ? `${searchResults.totalConversations} results · ${searchQuery}` : 'Recent conversations'}
+        </Text>
+      ) : <Box flexDirection="column" marginBottom={1}>
         <Box paddingX={1}>
           <Text bold color="cyan">dex</Text>
           {searchResults ? (
             <>
               <Text color="gray"> / </Text>
-              <Text color="white">{searchQuery}</Text>
+              <Text color="white">{cliTruncate(searchQuery, Math.max(1, width - 37))}</Text>
               <Text color="gray"> — {searchResults.totalConversations} results</Text>
               {searchResults.searchMode && (
                 <Text color="gray" dimColor> [{searchResults.searchMode}]</Text>
@@ -1187,7 +1129,7 @@ function UnifiedApp() {
         <Box paddingX={1}>
           <Text color="gray">{'─'.repeat(Math.max(0, width - 2))}</Text>
         </Box>
-      </Box>
+      </Box>}
 
       {/* Content */}
       <Box flexDirection="column" flexGrow={1} paddingX={1}>
@@ -1197,7 +1139,7 @@ function UnifiedApp() {
               {searchResults ? 'No results found.' : 'No conversations yet.'}
             </Text>
             {!searchResults && (
-              <Text color="gray">Run `dex sync` to index your conversations.</Text>
+              <Text color="gray">No supported conversations found. Check your local sources.</Text>
             )}
           </Box>
         ) : navState.viewMode === 'message' && navState.combinedMessages[navState.selectedMessageIndex] ? (
@@ -1212,6 +1154,16 @@ function UnifiedApp() {
             height={availableHeight}
             scrollOffset={navState.messageScrollOffset}
             query={activeQuery}
+          />
+        ) : compact ? (
+          <CompactSelection
+            item={displayItems[navState.selectedIndex]}
+            index={navState.selectedIndex}
+            count={displayItems.length}
+            view={navState.viewMode}
+            message={navState.combinedMessages[navState.selectedMessageIndex]}
+            match={navState.expandedSelectedMatch}
+            height={availableHeight}
           />
         ) : navState.viewMode === 'conversation' && expandedResult ? (
           <ConversationView
@@ -1275,8 +1227,9 @@ function UnifiedApp() {
         )}
       </Box>
 
-      {/* Footer */}
-      <Box flexDirection="column">
+      {compact ? (
+        <Text dimColor wrap="truncate">j/k move · Enter open · Esc back</Text>
+      ) : <Box flexDirection="column">
         <Box paddingX={1}>
           <Text color="gray">{'─'.repeat(Math.max(0, width - 2))}</Text>
         </Box>
@@ -1363,7 +1316,7 @@ function UnifiedApp() {
             ) : null}
           </Text>
         </Box>
-      </Box>
+      </Box>}
 
       {/* Export action menu overlay */}
       {exportMode === 'action-menu' && (
@@ -1389,7 +1342,7 @@ function UnifiedApp() {
 }
 
 export async function unifiedCommand(): Promise<void> {
-  if (!process.stdin.isTTY) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
     console.log('Run `dex` in a terminal for interactive mode.');
     console.log('Use `dex list` or `dex search <query>` for non-interactive use.');
     return;
@@ -1398,4 +1351,7 @@ export async function unifiedCommand(): Promise<void> {
   const app = withFullScreen(<UnifiedApp />);
   await app.start();
   await app.waitUntilExit();
+  // The terminal has been restored. Native handles or a background sync
+  // should not keep this interactive command alive after Ctrl+C or q.
+  process.exit(0);
 }

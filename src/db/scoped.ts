@@ -1,9 +1,9 @@
-import { candidates, countMatches, historyFile, metadata, readHistory } from './history';
+import { candidates, countMatches, historyFile, metadata, withTurns, readHistory } from './history';
 import { isAbsolute, join } from 'node:path';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { z } from 'zod';
 import { Profile, clean, policy, type Feed } from '../adapters/scoped';
-import { rowToConversation, rowToMessage } from './repository';
+import { rowToConversation, rowToMessage } from './rows';
 import type { NormalizedConversation } from '../adapters/types';
 import type { Conversation, Message } from '../schema';
 
@@ -106,9 +106,9 @@ async function open(home: string, gen: string, reuse = false) {
   if (existsSync(file)) {
     const sql = readHistory(file);
     try {
-      const conversations = reuse && cached?.path === file ? cached.conversations : metadata(sql);
+      const conversations = reuse && cached?.path === file ? cached.conversations : metadata(sql, reuse);
       if (reuse) cached = {path:file, conversations};
-      return {db:sql,sql,conversations,mt:undefined};
+      return {db:sql, sql, conversations: reuse ? withTurns(sql, conversations) : conversations, mt:undefined};
     } catch (error) {
       sql.close();
       throw error;
@@ -271,7 +271,9 @@ export async function lookup(home: string, args: unknown) {
     }
     const byId = new Map(selected.map((c) => [c.id, c]));
     const hits: { m: Message; c: Conversation; score: number; pos: number; following?: Message }[] = [];
-    const batchSize = 512;
+    // SQLite binds the allowed IDs as one JSON array. Repeat the full-text
+    // lookup only for legacy Lance filters with a bounded IN expression.
+    const batchSize = sql ? Math.max(1, selected.length) : 512;
     for (let i = 0; i < selected.length; i += batchSize) {
       const ids = selected.slice(i, i + batchSize).map((c) => c.id);
       if (ids.some((id) => !/^[a-f0-9]{32}$/.test(id))) throw Error('invalid conversation id');
@@ -466,6 +468,9 @@ export async function selectChats(home: string, q: Selection): Promise<Snapshot 
     .map((f) => [f.key, f]));
   const { db, conversations, mt, sql } = await open(home, gen, true);
   try {
+    const turnChat = sql && q.turn
+      ? sql.prepare('SELECT conversation_id FROM messages WHERE id=?').pluck().get(q.turn)
+      : undefined;
     const selected = conversations.filter((c) => {
       const s = c.sourceRef.scope;
       const feed = s && feeds.get(s.key);
@@ -481,7 +486,7 @@ export async function selectChats(home: string, q: Selection): Promise<Snapshot 
         (!q.recent || c.projectName === q.project) &&
         (!q.conversation || c.sourceRef.originalId === q.conversation) &&
         (!q.provider || c.source === q.provider) &&
-        (!q.turn || s.turns[q.turn])
+        (!q.turn || ((!sql || c.id === turnChat) && s.turns[q.turn]))
       );
     });
     return { db, selected, sql, mt, gen };
@@ -580,8 +585,12 @@ export async function browse(home: string, tool: 'conversations' | 'messages' | 
         selectedChats: selected.length };
     }
     const opts = Messages.parse(args);
+    const nativeChats = sql && opts.originalMessage
+      ? new Set(sql.prepare('SELECT conversation_id FROM messages WHERE originalMessage=?').pluck().all(opts.originalMessage))
+      : undefined;
     const matches = opts.originalMessage
-      ? selected.filter(c => Object.values(c.sourceRef.scope!.turns).some(t => t.originalId === opts.originalMessage))
+      ? selected.filter(c => (!nativeChats || nativeChats.has(c.id)) &&
+          Object.values(c.sourceRef.scope!.turns).some(t => t.originalId === opts.originalMessage))
       : selected;
     if (matches.length > 1) throw new BrowseError('Ambiguous conversation. Supply the unique chat handle.');
     const c = matches[0];

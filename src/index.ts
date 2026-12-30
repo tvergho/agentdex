@@ -26,9 +26,9 @@ const gracefulShutdown = (signal: string) => {
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { createRequire } from 'module';
-import { scoped } from './cli/commands/scoped';
+
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
 
@@ -37,34 +37,46 @@ const program = new Command()
   .description('Universal search for your coding agent conversations')
   .version(packageJson.version);
 
+// Do not load native database bindings or the interactive UI for unrelated commands.
+process.stdout.on('error', error => {
+  if (error.code === 'EPIPE') process.exit(0);
+  throw error;
+});
+
+program.hook('preAction', (_, command) => {
+  const opts = command.opts();
+  for (const key of ['limit', 'offset', 'expand', 'before', 'after', 'period', 'maxTokens', 'port', 'days']) {
+    const value = opts[key];
+    if (value === undefined) continue;
+    const min = ['offset', 'expand', 'before', 'after'].includes(key) ? 0 : 1;
+    const max = key === 'port' ? 65535 : Number.MAX_SAFE_INTEGER;
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < min || Number(value) > max)
+      command.error('error: --' + (key === 'maxTokens' ? 'max-tokens' : key) +
+        (key === 'port' ? ' must be between 1 and 65535' : ' must be an integer >= ' + min));
+  }
+  for (const key of ['from', 'to']) {
+    const value = opts[key];
+    if (value !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) ||
+        new Date(value).toISOString().slice(0, 10) !== value))
+      command.error('error: --' + key + ' requires a valid date (YYYY-MM-DD)');
+  }
+  if (command.name() === 'show' && opts.expand === undefined &&
+      ['before', 'after'].some(key => command.getOptionValueSource(key) === 'cli'))
+    command.error('error: --before and --after require --expand');
+  if (opts.from && opts.to && opts.from > opts.to) command.error('error: --from must not be later than --to');
+});
+
 if (process.env.DEX_PROFILE !== undefined) {
+  if (!process.env.DEX_PROFILE || !(await import('node:path')).isAbsolute(process.env.DEX_PROFILE))
+    program.error('dex: DEX_PROFILE must be an absolute directory');
+  const { scoped } = await import('./cli/commands/scoped');
   scoped(program);
 } else {
-  const {
-    syncCommand,
-    searchCommand,
-    listCommand,
-    showCommand,
-    statusCommand,
-    statsCommand,
-    exportCommand,
-    backupCommand,
-    importCommand,
-    unifiedCommand,
-    configCommand,
-    chatCommand,
-    billingImportCommand,
-    billingStatsCommand,
-    billingSyncCommand,
-    reviewCommand,
-    reflectCommand,
-  } = await import('./cli/commands/standard');
-
   program
     .command('sync')
     .description('Index conversations from all sources')
     .option('-f, --force', 'Force re-index all conversations')
-    .action(syncCommand);
+    .action(async (options) => (await import('./cli/commands/sync')).syncCommand(options));
 
   program
     .command('search [query...]')
@@ -78,7 +90,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('--to <date>', 'End date (YYYY-MM-DD)')
     .option('--offset <number>', 'Skip first N results (for pagination)')
     .option('-j, --json', 'Output as JSON (for MCP/agent use)')
-    .action((queryParts: string[], options) => searchCommand(queryParts.join(' '), options));
+    .action(async (queryParts: string[], options) => (await import('./cli/commands/search')).searchCommand(queryParts.join(' '), options));
 
   program
     .command('list')
@@ -90,23 +102,23 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('--to <date>', 'End date (YYYY-MM-DD)')
     .option('--offset <number>', 'Skip first N results (for pagination)')
     .option('-j, --json', 'Output as JSON (for MCP/agent use)')
-    .action(listCommand);
+    .action(async (options) => (await import('./cli/commands/list')).listCommand(options));
 
   program
     .command('show <id...>')
     .description('View a conversation')
     .option('-j, --json', 'Output as JSON (for MCP/agent use)')
-    .option('--format <format>', 'Content format: full, stripped, user_only, outline', 'full')
-    .option('--expand <index>', 'Expand around message index (use with --before/--after)')
+    .addOption(new Option('--format <format>', 'Content format').choices(['full', 'stripped', 'user_only', 'outline']).default('full'))
+    .option('--expand <index>', 'Expand around a zero-based message index (use with --before/--after)')
     .option('--before <n>', 'Messages before expand point', '2')
     .option('--after <n>', 'Messages after expand point', '2')
     .option('--max-tokens <n>', 'Truncate if total tokens exceed this limit')
-    .action(showCommand);
+    .action(async (value, options) => (await import('./cli/commands/show')).showCommand(value, options));
 
   program
     .command('status')
     .description('Show indexed conversation and message counts')
-    .action(statusCommand);
+    .action(async () => (await import('./cli/commands/status')).statusCommand());
 
   program
     .command('stats')
@@ -114,7 +126,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('-p, --period <days>', 'Time period in days', '30')
     .option('-s, --summary', 'Print quick summary (non-interactive)')
     .option('-j, --json', 'Output as JSON (for MCP/agent use)')
-    .action(statsCommand);
+    .action(async (options) => (await import('./cli/commands/stats')).statsCommand(options));
 
   program
     .command('export')
@@ -125,7 +137,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('--from <date>', 'Start date (YYYY-MM-DD)')
     .option('--to <date>', 'End date (YYYY-MM-DD)')
     .option('--id <id>', 'Export a single conversation by ID')
-    .action(exportCommand);
+    .action(async (options) => (await import('./cli/commands/export')).exportCommand(options));
 
   program
     .command('backup')
@@ -135,26 +147,26 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('-s, --source <source>', 'Filter by source (cursor, claude-code, codex, opencode)')
     .option('--from <date>', 'Start date (YYYY-MM-DD)')
     .option('--to <date>', 'End date (YYYY-MM-DD)')
-    .action(backupCommand);
+    .action(async (options) => (await import('./cli/commands/backup')).backupCommand(options));
 
   program
     .command('import <file>')
     .description('Import conversations from a backup archive')
     .option('--dry-run', 'Preview what would be imported without writing')
     .option('--force', 'Overwrite existing conversations')
-    .action(importCommand);
+    .action(async (value, options) => (await import('./cli/commands/import')).importCommand(value, options));
 
   program
     .command('config')
     .description('Open settings')
-    .action(configCommand);
+    .action(async () => (await import('./cli/commands/config')).configCommand());
 
   program
     .command('chat [query...]')
     .description('Start an AI chat session with dex tools (requires OpenCode)')
     .option('-p, --print', 'Print mode: output response to stdout without TUI')
-    .action((queryParts: string[], options: { print?: boolean }) =>
-      chatCommand({ query: queryParts.join(' '), print: options.print }));
+    .action(async (queryParts: string[], options: { print?: boolean }) =>
+      (await import('./cli/commands/chat')).chatCommand({ query: queryParts.join(' '), print: options.print }));
 
   program
     .command('review [branch]')
@@ -164,7 +176,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('-r, --repo <path>', 'Repository path (defaults to current directory)')
     .option('-j, --json', 'Output as JSON')
     .option('-e, --export <path>', 'Export review as markdown to directory')
-    .action(reviewCommand);
+    .action(async (value, options) => (await import('./cli/commands/review')).reviewCommand(value, options));
 
   program
     .command('reflect [project]')
@@ -177,7 +189,7 @@ if (process.env.DEX_PROFILE !== undefined) {
     .option('--force', 'Regenerate from scratch (ignore existing CLAUDE.md)')
     .option('-m, --model <model>', 'Model ID (default: claude-opus-4-6)')
     .option('--no-prs', 'Skip GitHub PR review analysis')
-    .action(reflectCommand);
+    .action(async (value, options) => (await import('./cli/commands/reflect')).reflectCommand(value, options));
 
   program
     .command('review-web <exportPath>')
@@ -214,19 +226,19 @@ if (process.env.DEX_PROFILE !== undefined) {
     .command('import <file>')
     .description('Import billing events from a Cursor CSV export')
     .option('--dry-run', 'Preview what would be imported without writing')
-    .action(billingImportCommand);
+    .action(async (value, options) => (await import('./cli/commands/billing')).billingImportCommand(value, options));
 
   billing
     .command('stats')
     .description('Show billing data statistics')
-    .action(billingStatsCommand);
+    .action(async () => (await import('./cli/commands/billing')).billingStatsCommand());
 
   billing
     .command('sync')
     .description('Fetch and sync billing data directly from Cursor API')
     .option('--dry-run', 'Preview what would be synced without writing')
     .option('--days <number>', 'Number of days of history to fetch', '365')
-    .action(billingSyncCommand);
+    .action(async (options) => (await import('./cli/commands/billing')).billingSyncCommand(options));
 
   // MCP server command
   program
@@ -259,8 +271,17 @@ if (process.env.DEX_PROFILE !== undefined) {
 
   // Default action when no subcommand is provided
   program.allowExcessArguments(false).action(async () => {
-    await unifiedCommand();
+    await (await import('./cli/commands/unified')).unifiedCommand();
   });
 }
 
-program.parse();
+try {
+  await program.parseAsync();
+} catch (error) {
+  let message = error instanceof Error ? error.message : 'Command failed';
+  if (error instanceof SyntaxError) message = 'Invalid JSON. Check the input and use double quotes for JSON keys.';
+  if (error instanceof Error && 'issues' in error && Array.isArray(error.issues))
+    message = error.issues.map(issue => [issue.path.join('.'), issue.message].filter(Boolean).join(': ')).join('\n');
+  console.error('dex: ' + message);
+  process.exitCode = 1;
+}

@@ -197,7 +197,7 @@ export async function runSync(
     progress.phase = 'error';
     progress.error = 'Another sync is already running. Please wait for it to complete.';
     onProgress({ ...progress });
-    return;
+    throw Error(progress.error);
   }
 
   try {
@@ -211,6 +211,7 @@ export async function runSync(
     const allConversations: { normalized: NormalizedConversation; adapter: typeof adapters[0]; location: SourceLocation }[] = [];
     const locationsToSync: { adapter: typeof adapters[0]; location: SourceLocation }[] = [];
 
+    let discoveryFailed = false;
     // Phase 1a: Detect all available adapters in parallel
     progress.phase = 'detecting';
     onProgress({ ...progress });
@@ -224,6 +225,7 @@ export async function runSync(
           };
         } catch (error) {
           // Log but don't fail - skip adapters that error during detection
+          discoveryFailed = true;
           console.error(`[sync] Error detecting ${adapter.name}:`, error);
           return { adapter, available: false };
         }
@@ -246,6 +248,7 @@ export async function runSync(
           };
         } catch (error) {
           // Log but don't fail - skip adapters that error during discovery
+          discoveryFailed = true;
           console.error(`[sync] Error discovering ${adapter.name}:`, error);
           return { adapter, locations: [] };
         }
@@ -352,6 +355,7 @@ export async function runSync(
             return { adapter, location, rawConversations };
           } catch (error) {
             // Log but don't fail - skip locations that error during extraction
+            discoveryFailed = true;
             console.error(`[sync] Error extracting from ${adapterName} at ${location.dbPath}:`, error);
             return { adapter, location, rawConversations: [] };
           }
@@ -376,6 +380,7 @@ export async function runSync(
     onProgress({ ...progress });
 
     if (allConversations.length === 0) {
+      if (!discoveryFailed) updateSyncCache(0, false);
       progress.phase = 'done';
       progress.currentSource = undefined;
       onProgress({ ...progress });

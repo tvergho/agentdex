@@ -70,8 +70,28 @@ export function readHistory(path: string): Database.Database {
   }
 }
 
-export function metadata(sql: Database.Database): Conversation[] {
-  return sql.prepare('SELECT metadata FROM chats').pluck().all().map(s => JSON.parse(String(s)));
+export function metadata(sql: Database.Database, headersOnly = false): Conversation[] {
+  // A chat can have thousands of turn references. Keep that map out of the
+  // cold-start path for browsing, counts and narrow searches on existing indexes.
+  const query = headersOnly
+    ? "SELECT json_remove(metadata, '$.sourceRef.scope.turns') FROM chats"
+    : 'SELECT metadata FROM chats';
+  return sql.prepare(query).pluck().all().map(s => JSON.parse(String(s)));
+}
+
+// Bind lazy reads to this snapshot only. Never cache a statement across close().
+export function withTurns(sql: Database.Database, headers: Conversation[]) {
+  const read = sql.prepare('SELECT metadata FROM chats WHERE chat=?').pluck();
+  return headers.map(c => {
+    const scope = c.sourceRef.scope!;
+    let turns: typeof scope.turns | undefined;
+    return { ...c, sourceRef: { ...c.sourceRef, scope: {
+      ...scope,
+      get turns() {
+        return turns ??= (JSON.parse(String(read.get(c.id))) as Conversation).sourceRef.scope!.turns;
+      },
+    } } };
+  });
 }
 
 // MATCH receives one quoted literal, never a caller-supplied FTS expression.

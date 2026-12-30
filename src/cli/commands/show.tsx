@@ -388,7 +388,7 @@ function formatOutline(messages: Message[]): string {
   }).join('\n');
 }
 
-async function printJsonShow(
+async function printFormattedShow(
   ids: string[],
   options: ShowOptions
 ): Promise<void> {
@@ -404,7 +404,11 @@ async function printJsonShow(
 
   for (const id of ids) {
     const conversation = await conversationRepo.findById(id);
-    if (!conversation) continue;
+    if (!conversation) {
+      console.error(`Conversation not found: ${id}`);
+      process.exitCode = 1;
+      continue;
+    }
 
     let messages = await messageRepo.findByConversation(id);
     const files = await filesRepo.findByConversation(id);
@@ -414,6 +418,8 @@ async function printJsonShow(
 
     // Apply expand filter if specified
     if (expandIndex !== undefined) {
+      if (expandIndex >= messages.length)
+        throw Error(`Message index ${expandIndex} is out of range for ${messages.length} messages (zero-based).`);
       const startIdx = Math.max(0, expandIndex - before);
       const endIdx = Math.min(messages.length, expandIndex + after + 1);
       hasMoreBefore = startIdx > 0;
@@ -469,7 +475,8 @@ async function printJsonShow(
         if (runningTokens + msgTokens > maxTokens) {
           // Truncate this message or skip
           const remainingBudget = maxTokens - runningTokens;
-          if (remainingBudget > 100) {
+          hasMoreAfter = true;
+          if (remainingBudget > 0) {
             const charBudget = remainingBudget * 4;
             truncatedMessages.push({
               ...msg,
@@ -497,23 +504,30 @@ async function printJsonShow(
     });
   }
 
-  console.log(JSON.stringify(output, null, 2));
+  if (options.json) console.log(JSON.stringify(output, null, 2));
+  else for (const chat of output.conversations) {
+    console.log(chat.title + ' · ' + chat.id);
+    for (const msg of chat.messages)
+      console.log(msg.role === 'outline' ? msg.content : `[${msg.index} · ${msg.role}] ${msg.content}`);
+    if (chat.has_more_after) console.log('… More messages available');
+  }
 }
 
 export async function showCommand(ids: string[], options: ShowOptions = {}): Promise<void> {
-  if (options.json) {
-    await printJsonShow(ids, options);
+  if (options.json || ids.length > 1 || options.expand !== undefined || options.maxTokens ||
+      (options.format && options.format !== 'full')) {
+    await printFormattedShow(ids, options);
     return;
   }
 
-  // For interactive/plain mode, only use first ID
+  // Interactive browsing is for a single conversation.
   const conversationId = ids[0];
   if (!conversationId) {
     console.error('Error: No conversation ID provided');
     process.exit(1);
   }
 
-  if (!process.stdin.isTTY) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
     await plainShow(conversationId);
     return;
   }

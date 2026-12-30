@@ -15,7 +15,6 @@ import {
   stripToolOutputs,
 } from './index';
 import {
-  Source,
   type Conversation,
   type Message,
   type ToolCall,
@@ -31,24 +30,7 @@ import {
   FileEdit,
 } from '../schema/index';
 
-// Helper to safely parse JSON with fallback
-function safeJsonParse<T>(value: unknown, fallback: T): T {
-  if (value === undefined || value === null || value === '') {
-    return fallback;
-  }
-  try {
-    return JSON.parse(value as string) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-// Default SourceRef for missing/corrupt data
-const defaultSourceRef: SourceRef = {
-  source: Source.Cursor,
-  originalId: '',
-  dbPath: '',
-};
+import { rowToConversation, rowToMessage, defaultSourceRef, safeJsonParse } from './rows';
 
 // Helper to group array by key
 function groupBy<T>(array: T[], keyFn: (item: T) => string): Record<string, T[]> {
@@ -97,58 +79,6 @@ function conversationToRow(conv: Conversation): Record<string, unknown> {
     git_branch: conv.gitBranch ?? '',
     git_commit_hash: conv.gitCommitHash ?? '',
     git_repository_url: conv.gitRepositoryUrl ?? '',
-  };
-}
-
-function rowToConversation(row: Record<string, unknown>): Conversation {
-  return {
-    id: row.id as string,
-    source: row.source as Conversation['source'],
-    title: row.title as string,
-    subtitle: (row.subtitle as string) || undefined,
-    workspacePath: (row.workspace_path as string) || undefined,
-    projectName: (row.project_name as string) || undefined,
-    model: (row.model as string) || undefined,
-    mode: (row.mode as string) || undefined,
-    createdAt: (row.created_at as string) || undefined,
-    updatedAt: (row.updated_at as string) || undefined,
-    messageCount: (row.message_count as number) || 0,
-    sourceRef: safeJsonParse<SourceRef>(row.source_ref_json, defaultSourceRef),
-    // PEAK view (sum-of-peaks across compaction segments)
-    totalInputTokens: (row.total_input_tokens as number) || undefined,
-    totalOutputTokens: (row.total_output_tokens as number) || undefined,
-    totalCacheCreationTokens: (row.total_cache_creation_tokens as number) || undefined,
-    totalCacheReadTokens: (row.total_cache_read_tokens as number) || undefined,
-    // SUM view (total across all API calls, matches billing)
-    sumInputTokens: (row.sum_input_tokens as number) || undefined,
-    sumOutputTokens: (row.sum_output_tokens as number) || undefined,
-    sumCacheCreationTokens: (row.sum_cache_creation_tokens as number) || undefined,
-    sumCacheReadTokens: (row.sum_cache_read_tokens as number) || undefined,
-    totalLinesAdded: (row.total_lines_added as number) || undefined,
-    totalLinesRemoved: (row.total_lines_removed as number) || undefined,
-    compactCount: (row.compact_count as number) || undefined,
-    gitBranch: (row.git_branch as string) || undefined,
-    gitCommitHash: (row.git_commit_hash as string) || undefined,
-    gitRepositoryUrl: (row.git_repository_url as string) || undefined,
-  };
-}
-
-function rowToMessage(row: Record<string, unknown>): Message {
-  return {
-    id: row.id as string,
-    conversationId: row.conversation_id as string,
-    role: row.role as Message['role'],
-    content: row.content as string,
-    timestamp: (row.timestamp as string) || undefined,
-    messageIndex: (row.message_index as number) || 0,
-    inputTokens: (row.input_tokens as number) || undefined,
-    outputTokens: (row.output_tokens as number) || undefined,
-    cacheCreationTokens: (row.cache_creation_tokens as number) || undefined,
-    cacheReadTokens: (row.cache_read_tokens as number) || undefined,
-    totalLinesAdded: (row.total_lines_added as number) || undefined,
-    totalLinesRemoved: (row.total_lines_removed as number) || undefined,
-    isCompactSummary: (row.is_compact_summary as boolean) || undefined,
-    gitSnapshot: (row.git_snapshot as string) || undefined,
   };
 }
 
@@ -763,14 +693,19 @@ export const messageRepo = {
     });
   },
 
-  async search(query: string, limit = 50): Promise<{ matches: MessageMatch[]; mode: 'fts' | 'basic' }> {
+  async search(query: string, limit = 50, allowed?: ReadonlyMap<string, Conversation>): Promise<{ matches: MessageMatch[]; mode: 'fts' | 'basic' }> {
     // Use getFreshMessagesTable to avoid stale table references after cleanup
     return withConnectionRecovery(async () => {
       const table = await getFreshMessagesTable();
 
       try {
-        const ftsResults = await table
-          .search(query, 'fts')
+        if (allowed?.size === 0) return { matches: [], mode: 'fts' as const };
+        const request = table.search(query, 'fts');
+        if (allowed) {
+          const ids = Array.from(allowed.keys(), id => "'" + id.replaceAll("'", "''") + "'");
+          request.where('conversation_id IN (' + ids.join(',') + ')');
+        }
+        const ftsResults = await request
           .select(['id', 'conversation_id', 'role', 'content', 'message_index', '_score'])
           .limit(limit)
           .toArray();
@@ -816,6 +751,7 @@ export const messageRepo = {
       outer: for await (const batch of scan) {
         for (const row of batch.toArray()) {
           if (matches.length >= limit) break outer;
+          if (allowed && !allowed.has(row.conversation_id as string)) continue;
           const content = row.content as string;
           if (!content) continue;
           const value = content.toLowerCase();
@@ -1469,7 +1405,7 @@ export async function getFileMatchesForConversations(
  * Add adjacent context to matches (e.g., assistant response after a user question).
  * This helps users see the resolution/outcome, not just where the term appeared.
  */
-async function enrichMatchesWithAdjacentContext(
+export async function enrichMatchesWithAdjacentContext(
   matches: MessageMatch[],
   conversationId: string
 ): Promise<MessageMatch[]> {
@@ -1514,11 +1450,22 @@ async function enrichMatchesWithAdjacentContext(
   });
 }
 
-export async function search(query: string, limit = 50): Promise<SearchResponse> {
+export async function search(query: string, limit = 50, options: {
+  allowed?: ReadonlyMap<string, Conversation>;
+  pageSize?: number;
+  context?: boolean;
+} = {}): Promise<SearchResponse> {
   const startTime = Date.now();
 
   // 1. Search messages
-  const { matches: messageMatches, mode: searchMode } = await messageRepo.search(query, limit);
+  // A single chat can occupy the entire first page of message hits.
+  let batch = await messageRepo.search(query, limit, options.allowed);
+  while (options.pageSize && batch.matches.length === limit &&
+      new Set(batch.matches.map(m => m.conversationId)).size < options.pageSize) {
+    limit *= 2;
+    batch = await messageRepo.search(query, limit, options.allowed);
+  }
+  const { matches: messageMatches, mode: searchMode } = batch;
 
   if (messageMatches.length === 0) {
     return {
@@ -1538,10 +1485,19 @@ export async function search(query: string, limit = 50): Promise<SearchResponse>
   const conversationIds = Object.keys(grouped);
   const conversations: Conversation[] = [];
 
-  for (const id of conversationIds) {
-    const conv = await conversationRepo.findById(id);
-    if (conv) {
-      conversations.push(conv);
+  if (options.allowed) {
+    for (const id of conversationIds) {
+      const conv = options.allowed.get(id);
+      if (conv) conversations.push(conv);
+    }
+  } else {
+    const table = await getConversationsTable();
+    const ids = conversationIds.map(id => "'" + id.replaceAll("'", "''") + "'");
+    const rows = await table.query().where('id IN (' + ids.join(',') + ')').toArray();
+    const byId = new Map(rows.map(row => [row.id as string, row]));
+    for (const id of conversationIds) {
+      const row = byId.get(id);
+      if (row) conversations.push(rowToConversation(row));
     }
   }
 
@@ -1553,7 +1509,7 @@ export async function search(query: string, limit = 50): Promise<SearchResponse>
     if (matches.length === 0) continue;
 
     // Enrich matches with adjacent context (e.g., assistant response after user query)
-    const enrichedMatches = await enrichMatchesWithAdjacentContext(matches, conv.id);
+    const enrichedMatches = options.context === false ? matches : await enrichMatchesWithAdjacentContext(matches, conv.id);
     const sortedMatches = [...enrichedMatches].sort((a, b) => b.score - a.score);
     const bestMatch = sortedMatches[0];
 

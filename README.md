@@ -121,10 +121,13 @@ dex stats
 
 ### `dex` (Home Screen)
 
-Run `dex` with no arguments to open the interactive home screen with tabs:
-- **Search** - Full-text search
-- **Recent** - Browse recent conversations
-- **Stats** - Analytics overview
+Run `dex` with no arguments. Type or paste a query and press Enter. A search submitted during first sync waits for indexing to finish.
+
+- Press Tab for recent conversations or Ctrl+S for statistics.
+- Press `?` in an empty field for filter examples. Ctrl+U or Esc clears the field.
+- Ctrl+C quits. On the home screen `q` is a normal search character. In the results list it quits.
+
+Piping `dex list` or `dex search` selects plain text. Use `--json` for structured output. Both accept `--limit` and `--offset` in conversations. Date filters include both endpoints (UTC).
 
 ### `dex search <query>`
 
@@ -186,6 +189,7 @@ View a complete conversation:
 dex show <conversation-id>
 dex show <id> --format stripped   # Remove tool outputs
 dex show <id> --format user_only  # Only user messages
+dex show <id> --expand 9 --before 1 --after 1  # Messages 8–10, zero-based
 dex show <id> -j                  # JSON output
 ```
 

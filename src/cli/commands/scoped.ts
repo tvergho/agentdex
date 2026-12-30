@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
 import { extractFeed, files, reviewExports, type Feed } from '../../adapters/scoped';
 import { createDeterministicId as hash } from '../../adapters/utils';
-import { browse, config, status, lookup, permitted, previous, type State } from '../../db/scoped';
+import { Query, browse, config, status, lookup, permitted, previous, type State } from '../../db/scoped';
 import { writeHistory } from '../../db/history';
 import type { NormalizedConversation } from '../../adapters/types';
 
@@ -150,6 +150,7 @@ export async function refresh(home: string, dry = false, purge?: string) {
 export function scoped(program: Command) {
   const home = process.env.DEX_PROFILE;
   if (!home || !isAbsolute(home)) throw Error('DEX_PROFILE must be an absolute directory');
+  program.description('Search and manage a private AgentDex profile. Run dex <command> --help for usage.');
   const print = (x: unknown) => console.log(JSON.stringify(x, null, 2));
   program.command('init').description('Create an empty private profile in a new directory').action(() => {
     mkdirSync(home, { mode: 0o700 });
@@ -158,35 +159,51 @@ export function scoped(program: Command) {
     });
     print({ profile: join(home, 'profile.json') });
   });
-  program.command('status').action(() => {
+  program.command('status').description('Show profile coverage and sync state').action(() => {
     config(home);
     print(status(home));
   });
   program
-    .command('sync')
-    .option('--dry-run')
+    .command('sync').description('Refresh the profile from configured sources')
+    .option('--dry-run', 'Preview changes without publishing')
     .action(async (o) => print(await refresh(home, !!o.dryRun)));
   program
-    .command('purge <account>')
-    .requiredOption('--confirm <alias>')
+    .command('purge <account>').description('Remove an account from the active index')
+    .requiredOption('--confirm <alias>', 'Repeat the account alias to confirm')
     .action(async (account, o) => {
       if (account !== o.confirm) throw Error('repeat the exact alias');
       print(await refresh(home, false, account));
     });
-  program.command('review <key> <keyword>').action((key, keyword) => {
+  program.command('review <key> <keyword>').description('Review export candidates for one source').action((key, keyword) => {
     const p = config(home);
     const f = p.sources.find((item) => item.key === key && !p.purged.includes(item.account));
     if (!f) throw Error('Unknown source');
     print(reviewExports(f, keyword));
   });
-  program.command('query <json>').action(async (json: string) => {
+  program.command('query <json>').description('Run a structured query against the profile').action(async (json: string) => {
     const { compose } = await import('../../db/compose');
     print(await compose(home, JSON.parse(json)));
   });
   for (const tool of ['conversations', 'messages', 'events'] as const) {
-    program.command(tool + ' [json]').action(async (json = '{}') => print(await browse(home, tool, JSON.parse(json))));
+    program.command(tool + ' [json]').description({
+      conversations: 'Browse conversations and find chat handles',
+      messages: 'Read a chat by message number or native message ID',
+      events: 'Browse recorded tool activity',
+    }[tool]).action(async (json = '{}') => print(await browse(home, tool, JSON.parse(json))));
   }
-  const search = program.command('search [terms...]').option('--distinct');
+  const search = program.command('search [terms...]')
+    .description('Search profile messages or expand a turn')
+    .option('--distinct', Query.shape.distinct.description)
+    .addHelpText('after', '\nExamples\n  dex search timeout --role user --order newest\n  dex search --turn <handle> --radius 2');
+  const help: Partial<Record<keyof typeof Query.shape, string>> = {
+    role: 'user or assistant', thenRole: 'Role for --then (user or assistant)',
+    view: 'full (default), compact, brief, ids or count',
+    order: 'relevance (default), newest or oldest', match: 'default, identifier or substring',
+    groupBy: 'Count by project, provider, role, branch, day or chat',
+    turn: 'Expand a turn handle', radius: 'Neighboring turns on each side (0–3, default 1)',
+    from: 'First day (YYYY-MM-DD)', to: 'Last day (YYYY-MM-DD)',
+    offset: 'Skip N matches', limit: 'Page size (1–20, default 6)', tail: 'Last 1–2048 characters',
+  };
   for (const key of [
     'account',
     'workspace',
@@ -205,8 +222,8 @@ export function scoped(program: Command) {
     'combine',
     'order',
     'start', 'tail',
-  ])
-    search.option('--' + key + ' <value>');
+  ] as const)
+    search.option('--' + key + ' <value>', help[key] ?? Query.shape[key].description ?? 'Exact ' + key);
   search.action(async (terms: string[], opts) =>
     print(await lookup(home, { ...opts, query: terms.join(' ') || undefined })),
   );
