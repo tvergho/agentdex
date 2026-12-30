@@ -831,3 +831,44 @@ test('recall follows named handoffs one hop within active scope', async t => {
   assert.equal((await search({exclude:'lives'})).length,2);
   assert.equal((await search({},{})).length,1);
 });
+
+test('recall distinguishes rare phrases across sessions and abstains on ties and common terms', async t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'dex-phrases-'));
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const env = {HOME:home, DEX_PROFILE:home, PATH:process.env.PATH!};
+  const scope = {account:'demo', workspace:'lab', project:'app'};
+  const examples = [
+    'invoice drift? we call it brass lantern', 'Brass lantern resolved. Fixed rounding.',
+    'brass lantern demo uses cents', 'brass lantern private', 'brass lanterns plural',
+    'stuck uploads? silver tower', 'silver tower alpha', 'silver tower beta',
+    'lag spike? open panel', ...Array(5).fill('open panel'),
+    'slow checkout? lemon, tree', 'lemon tree root', 'the other brass lantern fix',
+  ];
+  const sources = examples.map((text,i) => {
+    const id='chat'+i, root=join(home,id+'.jsonl');
+    const msg=(content:string, mid:string)=>({type:'response_item',timestamp:'2026-01-01T10:00:00Z',
+      payload:{type:'message',role:i===1?'assistant':'user',id:mid,content}});
+    writeFileSync(root,[{type:'session_meta',payload:{id,cwd:'/demo',git:{branch:i===16?'dev':'main'}}},
+      msg(text,'key'+i),...(i===0?[msg('brass lantern here','same')]:[])].map(r=>JSON.stringify(r)).join('\n'));
+    return {...scope,key:id,provider:'codex',id,root,approved:true,surface:'cli',cwd:'/demo',
+      workspace:i===3?'other':'lab'};
+  });
+  writeFileSync(join(home,'profile.json'),JSON.stringify({version:1,sources}),{mode:0o600});
+  execFileSync(process.execPath,[resolve('dist/index.js'),'sync'],{env});
+  const {createRecall}=await import('../../src/db/recall');
+  const recall=createRecall(home);
+  const search=async(find:string,opts={})=>{
+    const page=await recall({...scope,requests:[{find,branch:'main',...opts}]});
+    const table=page.results[0]!;
+    assert.equal(table.total,1);
+    return table.rows.map(r=>Object.fromEntries(table.columns.map((k,i)=>[k,r[i]])));
+  };
+  const rows=await search('invoice drift');
+  assert.deepEqual(rows.map(r=>r.originalMessage),['key0','key1']);
+  assert.equal(rows[1].via,'brass lantern');
+  assert.equal(rows[1].sourceTurn,rows[0].turn);
+  for (const opts of [{role:'user'},{links:false},{exclude:'rounding'},{session:'chat0'}])
+    assert.equal((await search('invoice drift',opts)).length,1);
+  for (const find of ['stuck uploads','lag spike','slow checkout'])
+    assert.equal((await search(find)).length,1);
+});
