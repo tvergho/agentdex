@@ -38,9 +38,11 @@ export async function relatedRows(home: string, scope: Filters, hits: Row[], fin
         ...(exclude ? [{field:'text',op:'excludes',value:exclude}] : [])],
       select:['conversation','provider','number','role','originalMessage','date','turn','text'],
     }}, text => messageWindow(text,{find:term}));
+    const origin = String(hits.find(hit => hit.turn === sourceTurn)!.text).toLowerCase();
     let count = 0;
     for (const row of data.results) {
       if (seen.has(row.turn)) continue;
+      if (!compatibleSubject(origin,String(row.text).toLowerCase(),term)) continue;
       seen.add(row.turn);
       links.push({...row,via:term,sourceTurn});
       if (++count === 2) break;
@@ -70,7 +72,7 @@ function pairs(hits: Row[], find: string) {
       // Expand from a naming or routing cue, not from a later result
       // mentioning the label. This also avoids probing arbitrary word pairs.
       const prefix = a.input!.slice(Math.max(0, a.index! - 64), a.index);
-      if (!namesLabel(prefix) && !/\b(?:to|with|under|into|via|at|of|using|see|ask|try|is|was|are|were|use|by|on|in)\s+(?:the )?$|[:=]\s*$/.test(prefix)) continue;
+      if (!namesLabel(prefix) && !/\b(?:to|with|under|into|via|at|of|using|see|ask|try|is|was|are|were|use|by|on|in)\s+(?:the )?$|[:=–—]\s*$/.test(prefix)) continue;
       if (term.length >= 6 && !probes.has(term)) probes.set(term,hit);
     }
   }
@@ -89,12 +91,46 @@ function namesLabel(prefix: string) {
   return /\b(call(?:s|ed)?|named|aka|nickname[ds]?|known as|refer(?:s|red)? to|meant by|tracked as|filed under)\b[^.!?\n]{0,42}$/.test(prefix);
 }
 
+// A shared label, test environment or outcome isn't a device identifier.
+// Compare only the cleaned previews. A model mismatch overrides text overlap.
+const pending = /\b(pending|awaiting|waiting|unconfirmed|unverified|simulat(?:ed|or)|lab|needs? (?:consent|approval|verification)|not yet)\b/;
+const outcome = /\b(pass(?:ed|es)|failed|verified|confirmed|approved|cleared|granted|validated|signed off|green light|go ahead)\b/;
+const generic = new Set(('field bench lab test tests testing trial result results status pending waiting ' +
+  'awaiting simulator simulated real actual passed verified failed confirmed approval permission ' +
+  'approved worked working works run runs running check checked report reports team crew device ' +
+  'called named known filed tracked version build release model').split(' '));
+
+function subjects(text: string, term: string) {
+  const ids = new Set<string>(), pairs = new Set<string>();
+  let previous = '', end = -1;
+  const input = text.replaceAll(term, ' / ');
+  for (const match of input.matchAll(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu)) {
+    const word = match[0], start = match.index!;
+    if (/^\p{L}{1,12}[-_]?\d+[\p{L}\p{N}]*$/u.test(word)) ids.add(word);
+    const content = /^\p{L}{2,}$/u.test(word) && !filler.has(word) && !generic.has(word);
+    if (content && previous && /^[\s-]+$/.test(input.slice(end,start))) pairs.add(previous+' '+word);
+    previous = content ? word : '';
+    end = start + word.length;
+  }
+  return {ids,pairs};
+}
+
+function compatibleSubject(source: string, target: string, term: string) {
+  // Explicit ticket IDs already label an issue. For human-readable labels,
+  // require independent evidence when matching a pending check or test result.
+  if (/^[a-z][a-z0-9]{0,11}-\d{1,9}$/.test(term)) return true;
+  if (!pending.test(source) && !outcome.test(target)) return true;
+  const a = subjects(source,term), b = subjects(target,term);
+  if (a.ids.size && b.ids.size) return [...a.ids].some(id => b.ids.has(id));
+  return [...a.pairs].some(pair => b.pairs.has(pair));
+}
+
 function support(source: string, text: string, term: string) {
   const example = /\b(demo|mock|sample|sandbox|example|training|tutorial|prototype)\b/;
   if ((example.test(text) && !example.test(source)) ||
       /\b(unrelated|different (?:thing|project)|namesake)\b/.test(text)) return 0;
   const start = position(text, term, true);
-  if (start < 0) return 0;
+  if (start < 0 || !compatibleSubject(source,text,term)) return 0;
   const words = contextWords(source, term);
   const shared = [...contextWords(text, term)].filter(word => words.has(word)).length;
   // Nicknames can completely replace the original wording. Allow that

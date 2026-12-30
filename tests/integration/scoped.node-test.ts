@@ -853,6 +853,15 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
     'damaged crates under low tide', 'low tide has crates in the unrelated project',
     'ticket for shared invoice refunds to blue sail', 'blue sail handles shared invoice refunds',
     'blue sail sells invoice forms',
+    'dock outage: battery backup pending. called red tree', 'red tree verified for the door sensor',
+    'motion sensor awaiting field test. called hill top', 'hill top passed field test on smoke sensor',
+    'hinge failure: gate latch pending. named iron gate', 'iron gate verified on gate latch',
+    'north entrance beacon AX7 awaiting results. named cold moon', 'cold moon verified on entrance beacon AX8',
+    'south endpoint AX2 pending. called pale sun', 'pale sun verified for AX2',
+    'air filter pending lab test under "dry grass"', 'dry grass passed lab test on oil filter',
+    'floor leak — blue button','blue button handled floor repairs',
+    'power outage: spare switch awaiting field test. named storm cloud', 'storm cloud verified for spare switch',
+    'storm cloud passed the field test for spare fuse',
   ];
   const sources = examples.map((text,i) => {
     const id='chat'+i, root=join(home,id+'.jsonl');
@@ -882,7 +891,9 @@ test('recall distinguishes rare phrases across sessions and abstains on ties and
   for (const opts of [{role:'user'},{links:false},{exclude:'rounding'},{session:'chat0'}])
     assert.equal((await search('invoice drift',opts)).length,1);
   assert.deepEqual((await search('missing stamps')).map(r=>r.originalMessage),['key21','key22']);
-  for (const find of ['stuck uploads','lag spike','slow checkout','duplicate charge',
+  for (const find of ['hinge failure','south endpoint','floor leak','power outage'])
+    assert.equal((await search(find)).length,2,find);
+  for (const find of ['dock outage','motion sensor','north entrance','air filter','stuck uploads','lag spike','slow checkout','duplicate charge',
     'station outage','missing boats','lookup mismatch','refund policy','damaged crates','check cache'])
     assert.equal((await search(find)).length,1);
 });
