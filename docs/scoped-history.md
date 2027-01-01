@@ -31,6 +31,37 @@ Use a distinct key per mapping and a single owner for each provider/account/work
 
 For exports use folder mode, one provider and account per folder. Named conversation JSON members and vendor ZIP files are read without extracting media. Gemini activity is English prompt-only. Grok is provisional. Review local title matches with `dex review demo keyword`. Keep unknown IDs out of allow. Set blockTerms per feed to quarantine entire conversations containing local exclusion markers. Drop new parts without removing older ones. Replay merges by message ID, keeps alternative mapping nodes and does not delete on absence. An explicit exclusion or recognized tombstone removes the conversation. Edit profile.json atomically. Purge writes a deny entry to purged and rebuilds the published data without the account. It never deletes upstream material or backups.
 
+## Native profiles
+
+Use this opt-in mode only with trusted, single-account provider homes. Every eligible project is in scope, including sessions with missing or obsolete working directories. The project label is a search filter. It cannot prove ownership or separate work from personal history. Use explicit mappings for mixed stores. Upgrading and plain `dex init` leave whole-store discovery off.
+
+```sh
+export DEX_PROFILE="$HOME/.agentdex-native"
+dex init --native
+# Inspect "$DEX_PROFILE/profile.json" before even a dry run.
+dex sync --dry-run
+dex sync
+dex status
+dex serve
+```
+
+Initialization only writes a private configuration. It records the absolute provider homes at that time. Keep at most one entry per provider. Remove any unwanted entry before scanning. Use real directory paths without symlinks. Native profiles are separate from allowlisted sources, exact-directory discovery, coding events and exports. Use a new directory when changing modes.
+
+| Provider | Home at initialization | Files scanned recursively |
+| --- | --- | --- |
+| Codex | `CODEX_HOME` or `~/.codex` | `sessions/` and `archived_sessions/` |
+| Claude Code | `CLAUDE_CONFIG_DIR` or `~/.claude` | `projects/`, including nested agent files |
+
+- Supported files are `.jsonl` and `.jsonl.zst`. Compressed input needs the `zstd` executable on the sync process's PATH. Missing or failed decompression appears under `skipped.zstd`.
+- The default account and workspace aliases are both `local`. The project is the working directory basename, a hashed label for unsupported names, or `unassigned` when missing. Projects with identical names can share this label. Narrow by absolute working directory when necessary.
+- The reader keeps user and assistant text. It skips tool payloads and recognized scaffolding. Claude Code sidecars use `sessionId/agent-filename` without the extension. Inspect original message IDs and line references before relying on a result.
+- Set `exclude` to session IDs and `blockTerms` to case-insensitive substrings per provider. Both lists start empty. A match in the transcript path, recognized working directory, repository, branch or message text holds the session. Known private, ephemeral or disabled records, duplicate identities and malformed inputs are withheld. Codex checks the newest numbered `state_*.sqlite` catalog when present. Restrictions propagate along known parent links. Missing metadata can leave relationships unknown. Filtering and redaction cannot guarantee removal of sensitive content.
+- Changing the exclusion lists hides that provider's previous results until the next sync. Source-side changes take effect on sync. The profile includes private file paths and IDs, even for held files. Protect its entire directory. The default `dex purge local --confirm local` affects **both** default feeds.
+
+A dry run reads inputs and reports projected counts without publishing. Check `files`, `scanned` (files reprocessed), `count` (indexed sessions), `messages`, `held` and `skipped` by provider. A missing home counts as empty. A successful native sync withdraws missing or held files from search, so confirm that any mounted storage is available first. Keep independent backups. Removing a result from search does not securely erase disk contents.
+
+Run sync periodically yourself. Complete records appended during a scan may wait until the next sync. Retry a failed scan after files settle. A running scoped MCP server sees new generations on subsequent requests. Point the client at the same absolute `DEX_PROFILE` when launching `dex serve`.
+
 ## Optional local discovery
 
 For a dedicated, single-account transcript directory, a source can opt into indexing future sessions on each sync. Do not enable discovery for mixed accounts or shared directories. A project path alone does not establish ownership. Use explicit file and ID mappings for those cases.

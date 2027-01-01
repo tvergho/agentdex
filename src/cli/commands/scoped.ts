@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from 'commander';
@@ -42,21 +43,34 @@ function merge(old: NormalizedConversation | undefined, next: NormalizedConversa
 }
 export async function refresh(home: string, dry = false, purge?: string) {
   process.umask(0o077);
-  const profile = config(home);
   const lock = join(home, 'sync.lock');
   mkdirSync(lock);
   const temp = 'gen-' + randomUUID(),
     stage = join(home, temp);
   let published = false;
   try {
+    const profile = config(home);
     const before = status(home),
       state: State = { generation: before.generation, backend: before.backend, sources: {} };
+    if (before.generation && profile.sources.length && !!before.native !== !!profile.sources[0]?.native)
+      throw Error('Create a separate profile to switch between native and mapped history');
     if (purge) {
       if (!profile.sources.some((f) => f.account === purge)) throw Error('unknown account');
       profile.purged = [...new Set([...profile.purged, purge])];
       if (!dry) atomic(join(home, 'profile.json'), profile);
     }
     const feeds = profile.sources.filter((f) => !profile.purged.includes(f.account));
+    if (profile.sources.some((f) => f.native) || (before.native && !profile.sources.length)) {
+      const { refreshNative } = await import('../../db/native');
+      const next = await refreshNative(home, stage, before, feeds, dry);
+      if (!dry) {
+        atomic(join(home, 'current.json'), next);
+        published = true;
+        if (before.generation && before.generation !== next.generation)
+          rmSync(join(home, before.generation), { recursive: true, force: true });
+      }
+      return next;
+    }
     let changed =
       !before.generation || before.backend !== 'sqlite-fts5' ||
       !!purge ||
@@ -152,13 +166,43 @@ export function scoped(program: Command) {
   if (!home || !isAbsolute(home)) throw Error('DEX_PROFILE must be an absolute directory');
   program.description('Search and manage a private AgentDex profile. Run dex <command> --help for usage.');
   const print = (x: unknown) => console.log(JSON.stringify(x, null, 2));
-  program.command('init').description('Create an empty private profile in a new directory').action(() => {
-    mkdirSync(home, { mode: 0o700 });
-    writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources: [] }) + '\n', {
-      mode: 0o600, flag: 'wx',
+  program
+    .command('init')
+    .description('Create a private profile in a new directory')
+    .option(
+      '--native',
+      'Include all local Codex and Claude Code sessions across projects, archives and subagents'
+    )
+    .action((options) => {
+      const sources = options.native
+        ? ['codex', 'claude-code'].map((provider) => {
+            const codex = provider === 'codex';
+            const root = codex
+              ? process.env.CODEX_HOME || join(homedir(), '.codex')
+              : process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+            if (!isAbsolute(root)) throw Error('Native provider homes must be absolute');
+            return {
+              key: provider,
+              provider,
+              root: join(root, '.'),
+              native: true,
+              approved: true,
+              project: 'unassigned',
+              workspace: 'local',
+              account: 'local',
+              surface: codex ? 'rollout' : 'code',
+              exclude: [],
+              blockTerms: [],
+            };
+          })
+        : [];
+      mkdirSync(home, { mode: 0o700 });
+      writeFileSync(join(home, 'profile.json'), JSON.stringify({ version: 1, sources }, null, 2) + '\n', {
+        mode: 0o600,
+        flag: 'wx',
+      });
+      print({ profile: join(home, 'profile.json') });
     });
-    print({ profile: join(home, 'profile.json') });
-  });
   program.command('status').description('Show profile coverage and sync state').action(() => {
     config(home);
     print(status(home));

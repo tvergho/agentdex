@@ -22,6 +22,21 @@ dex status
 dex search '"cache invalidation"' --project demo
 ```
 
+### Search across local Codex and Claude Code projects
+
+**New in 0.8.0.** If you control both provider homes and want to include all their projects, create a [dedicated native profile](docs/scoped-history.md#native-profiles). Existing profiles keep their current permissions. For mixed personal and work history, use the explicit mappings above.
+
+```sh
+export DEX_PROFILE="$HOME/.agentdex-native"
+dex init --native
+# Review profile.json, remove unwanted providers and set exclusions before scanning.
+dex sync --dry-run
+dex sync
+dex status
+```
+
+Each sync checks for new sessions, archived Codex rollouts and Claude Code subagents across working directories. Install the `zstd` command to read compressed archives. Subsequent syncs reuse unchanged files and remove missing transcripts from the active index. Run `dex sync` again to pick up new messages.
+
 ### How retrieval works
 
 ```text
@@ -375,7 +390,7 @@ Search runs locally without model downloads or background inference. The standar
 ### Upgrading from 0.6.0
 
 1. Pause old sync jobs and embedding workers. Back up the profile and its active generation together before upgrading. Keep a copy of the old launcher for rollback.
-2. Install 0.7.1. If your scoped client expects `search`, `recent` or `context`, switch its arguments to `["serve", "--standard"]`. Set `view: "full"` on requests that need paths. Otherwise use `["serve"]` for recall.
+2. Install 0.8.0. If your scoped client expects `search`, `recent` or `context`, switch its arguments to `["serve", "--standard"]`. Set `view: "full"` on requests that need paths. Otherwise use `["serve"]` for recall.
 3. With the same `DEX_PROFILE` set, run `dex sync --dry-run` and inspect source errors. Run `dex sync` to migrate authorized rows to SQLite, even when no files changed. The writer replaces the previous generation. Check `dex status` for `backend: "sqlite-fts5"`, counts, held records and source errors.
 4. Restart the MCP client to refresh its tool catalog. An existing LanceDB profile stays on the individual tools until migration. The old CLI cannot read the new snapshot. See [rollback](docs/scoped-history.md#refresh-and-rollback).
 

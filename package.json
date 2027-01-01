@@ -1,6 +1,6 @@
 {
   "name": "agentdex",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Local full-text search for AI coding conversations with scoped SQLite FTS5 profiles and batched MCP recall",
   "type": "module",
   "license": "MIT",
@@ -55,7 +55,7 @@
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
     "test:cursor": "node --import tsx --test tests/unit/adapters/cursor.node-test.ts",
-    "test:scoped": "node --import tsx --test tests/integration/scoped.node-test.ts",
+    "test:scoped": "node --import tsx --test tests/integration/scoped.node-test.ts tests/integration/native.node-test.ts tests/unit/adapters/native.node-test.ts",
     "test:cli": "node --import tsx --test tests/integration/cli.node-test.ts",
     "test:all": "bun run build && bun test && npm run test:cursor && npm run test:scoped && npm run test:cli",
     "reset": "rm -rf ~/.dex 2>/dev/null; echo '✓ Data directory reset'"

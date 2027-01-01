@@ -25,28 +25,17 @@ export function writeHistory(stage: string, rows: NormalizedConversation[]) {
         CREATE INDEX dated_role ON messages(conversation_id,role,timestamp DESC,message_index DESC);
         CREATE INDEX event_call ON events(chat,callId);
         CREATE INDEX event_file ON events(file,chat);
+        CREATE INDEX native_session ON chats(conversation);
+        CREATE INDEX project_name ON chats(project);
+        CREATE INDEX provider_name ON chats(provider);
         CREATE INDEX branch_date ON chats(branch,date);
         CREATE VIRTUAL TABLE terms USING fts5(body,content='',tokenize='trigram case_sensitive 1');
       `);
-      const chat = db.prepare('INSERT INTO chats VALUES (?,?,?,?,?,?,?,?)');
-      const message = db.prepare('INSERT INTO messages VALUES (?,?,?,?,?,?,?)');
-      const term = db.prepare('INSERT INTO terms(rowid,body) VALUES (?,?)');
-      const event = db.prepare('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)');
+      const insert = historyInserter(db);
       let count = 0;
-      for (const { conversation: c, messages } of rows) {
-        const scope = c.sourceRef.scope!;
-        if (c.messageCount !== messages.length) throw Error('inconsistent message count');
-        chat.run(c.id, c.sourceRef.originalId, c.gitBranch, c.projectName, c.source,
-          c.messageCount, c.updatedAt, JSON.stringify(c));
-        for (const [i, m] of messages.entries()) {
-          if (m.conversationId !== c.id || m.messageIndex !== i) throw Error('inconsistent order');
-          const row = message.run(m.id, c.id, m.role, m.content, m.timestamp ?? '', i,
-            scope.turns[m.id]!.originalId);
-          term.run(row.lastInsertRowid, m.content.toLowerCase().replaceAll('\0', ' '));
-          count++;
-        }
-        for (const e of scope.events ?? [])
-          event.run(c.id, e.kind, e.callId, e.file, e.command, e.exitCode, e.date, e.reference);
+      for (const row of rows) {
+        insert(row);
+        count += row.messages.length;
       }
       if (db.prepare('SELECT count(*) FROM messages').pluck().get() !== count)
         throw Error('incomplete history');
@@ -57,6 +46,41 @@ export function writeHistory(stage: string, rows: NormalizedConversation[]) {
   }
 }
 
+export function historyInserter(db: Database.Database) {
+  const chat = db.prepare('INSERT INTO chats VALUES (?,?,?,?,?,?,?,?)');
+  const message = db.prepare('INSERT INTO messages VALUES (?,?,?,?,?,?,?)');
+  const term = db.prepare('INSERT INTO terms(rowid,body) VALUES (?,?)');
+  const event = db.prepare('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)');
+  return ({ conversation: c, messages }: NormalizedConversation) => {
+    const scope = c.sourceRef.scope!;
+    if (c.messageCount !== messages.length) throw Error('inconsistent message count');
+    chat.run(
+      c.id,
+      c.sourceRef.originalId,
+      c.gitBranch,
+      c.projectName,
+      c.source,
+      c.messageCount,
+      c.updatedAt,
+      JSON.stringify(c)
+    );
+    for (const [i, m] of messages.entries()) {
+      if (m.conversationId !== c.id || m.messageIndex !== i) throw Error('inconsistent order');
+      const row = message.run(
+        m.id,
+        c.id,
+        m.role,
+        m.content,
+        m.timestamp ?? '',
+        i,
+        scope.turns[m.id]!.originalId
+      );
+      term.run(row.lastInsertRowid, m.content.toLowerCase().replaceAll('\0', ' '));
+    }
+    for (const e of scope.events ?? [])
+      event.run(c.id, e.kind, e.callId, e.file, e.command, e.exitCode, e.date, e.reference);
+  };
+}
 export function readHistory(path: string): Database.Database {
   const sql = new Database(path, { readonly: true, fileMustExist: true });
   try {

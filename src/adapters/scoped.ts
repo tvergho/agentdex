@@ -23,6 +23,7 @@ export const Feed = z
     approved: z.literal(true),
     codingEvents: z.literal(true).optional(),
     folder: z.boolean().default(false),
+    native: z.literal(true).optional(),
     discover: z.boolean().default(false),
     // Exact per-conversation allowlist for mixed exports and native databases.
     allow: z.array(z.string().min(1)).default([]),
@@ -31,23 +32,56 @@ export const Feed = z
     cwd: z.string().optional(),
   })
   .strict()
-  .refine(f => !f.codingEvents || f.provider === 'codex', 'codingEvents requires Codex')
   .refine(
-    (f) => !f.discover || (
-      ['codex', 'claude-code'].includes(f.provider) && !f.folder && !f.id && !f.allow.length &&
-      !!f.cwd && f.cwd.startsWith('/') && f.cwd !== '/' && f.root !== '/'
-    ),
-    'Discovery requires a dedicated transcript directory and exact absolute project cwd',
+    (f) =>
+      !f.native ||
+      (['codex', 'claude-code'].includes(f.provider) &&
+        !f.discover &&
+        !f.folder &&
+        !f.codingEvents &&
+        !f.allow.length &&
+        !f.id &&
+        f.cwd === undefined &&
+        f.root !== '/' &&
+        resolve(f.root) === f.root),
+    'Native history requires an absolute, dedicated provider home without cwd or ID mappings'
+  )
+  .refine((f) => !f.codingEvents || f.provider === 'codex', 'codingEvents requires Codex')
+  .refine(
+    (f) =>
+      !f.discover ||
+      (['codex', 'claude-code'].includes(f.provider) &&
+        !f.folder &&
+        !f.id &&
+        !f.allow.length &&
+        !!f.cwd &&
+        f.cwd.startsWith('/') &&
+        f.cwd !== '/' &&
+        f.root !== '/'),
+    'Discovery requires a dedicated transcript directory and exact absolute project cwd'
   );
 export type Feed = z.infer<typeof Feed>;
 export const Profile = z
   .object({ version: z.literal(1), sources: z.array(Feed), purged: z.array(label).default([]) })
   .strict()
-  .refine((p) => new Set(p.sources.map((s) => s.key)).size === p.sources.length, 'duplicate key');
+  .refine((p) => new Set(p.sources.map((s) => s.key)).size === p.sources.length, 'duplicate key')
+  .refine(
+    (p) =>
+      !p.sources.some((f) => f.native) ||
+      (p.sources.every((f) => f.native) &&
+        new Set(p.sources.map((f) => f.provider)).size === p.sources.length),
+    'Use a separate native profile with one home per provider'
+  );
 // Invalidate previously published turns immediately when quarantine rules change.
-export const policy = (f: Feed) => hash(JSON.stringify([f.discover, f.blockTerms, ...(f.codingEvents ? ['events-v1'] : [])]));
-
-type Turn = {
+export const policy = (f: Feed) =>
+  hash(
+    JSON.stringify(
+      f.native
+        ? ['native-v1', f.blockTerms, f.exclude, f.project]
+        : [f.discover, f.blockTerms, ...(f.codingEvents ? ['events-v1'] : [])]
+    )
+  );
+export type Turn = {
   id: string;
   role: string;
   text: string;
@@ -75,7 +109,7 @@ export function clean(s: string) {
 }
 const stamp = (x: unknown) =>
   typeof x === 'number' && x < 1e11 ? parseTimestamp(x * 1000) : parseTimestamp(x);
-const body = (a: unknown): string =>
+export const body = (a: unknown): string =>
   typeof a === 'string'
     ? a
     : Array.isArray(a)
@@ -124,7 +158,7 @@ export function normalizeFeed(f: Feed, sets: RecordSet[]): Batch {
       held++;
       continue;
     }
-    if (!f.discover && (f.id ? item.id !== f.id : !f.allow.includes(item.id))) {
+    if (!f.native && !f.discover && (f.id ? item.id !== f.id : !f.allow.includes(item.id))) {
       held++;
       continue;
     }

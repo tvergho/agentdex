@@ -1,4 +1,4 @@
-# How AgentDex 0.7 retrieves history
+# How AgentDex 0.8 retrieves history
 
 AgentDex retrieves evidence from local histories. The calling agent reads that evidence and writes the answer. Search uses text indexes. There is no model download, embedding worker, vector lookup, hybrid ranking or LLM call in the search path.
 
@@ -19,6 +19,14 @@ A launcher fixes the profile location. Requests can narrow the scope of a profil
 3. One transaction creates `history.sqlite` with conversations in `chats`, ordered `messages`, structured `events` and a contentless FTS5 trigram index over lowercased message text. The writer verifies counts before publishing the new `current.json` pointer. The old generation can then be removed.
 
 A successful sync can include failed feeds. Inspect `dex status` and compare checkpoints before relying on coverage. Removing a source file alone does not necessarily purge historical messages. [Migration and rollback](scoped-history.md#refresh-and-rollback) require a separate backup if the previous version must remain usable.
+
+### Incremental native profiles
+
+[Native profiles](scoped-history.md#native-profiles) mirror current source files. The writer inventories paths and compares file identity, size, timestamps, feed policy and catalog metadata with a private `native_files` table. It screens changed transcripts, then resolves duplicate IDs and descendant exclusions across the inventory, including unchanged sessions. When nothing changes it keeps the current generation. Inventory work still scales with file count.
+
+For changes, the writer clones the previous database into staging or copies it on filesystems without reflinks. Allow space for another database. It removes obsolete messages and their FTS postings, rereads admitted changes one session at a time, verifies the screened digest and commits the transaction before publishing. Active JSONL files are bounded to the discovered byte length when a complete line boundary is available. The previous generation stays active on failure. This path preserves the same MCP contract as other scoped SQLite profiles.
+
+Run `bun run build` followed by `node scripts/bench-native.mjs 10000` to measure initial, unchanged and single-file updates against synthetic two-message Claude Code sessions. The script checks generation reuse, scan counts, replacement and scoped search. Longer histories, decompression and different filesystems can substantially change the timings.
 
 ## Scoped read path
 

@@ -12,13 +12,16 @@ export type Checkpoint = {
   success?: string;
   error?: string;
   held?: number;
+  files?: number;
+  scanned?: number;
+  skipped?: Record<string, number>;
   count?: number;
   messages?: number;
   latest?: string;
   earliest?: string;
   checked?: string;
 };
-export type State = { backend?: 'sqlite-fts5'; generation?: string; sources: Record<string, Checkpoint> };
+export type State = { native?: boolean; backend?: 'sqlite-fts5'; generation?: string; sources: Record<string, Checkpoint> };
 export function config(home: string) {
   const file = join(home, 'profile.json');
   const dir = lstatSync(home);
@@ -48,10 +51,9 @@ export function permitted(c: Conversation, feeds: Feed[]) {
         f.surface === s.surface &&
         f.root === s.root &&
         c.source === f.provider &&
-        c.projectName === f.project &&
-        f.cwd === c.workspacePath &&
+        (f.native || (c.projectName === f.project && f.cwd === c.workspacePath)) &&
         !f.exclude.includes(ref.originalId) &&
-        (f.discover || (f.id ? f.id === ref.originalId : f.allow.includes(ref.originalId))),
+        (f.native || f.discover || (f.id ? f.id === ref.originalId : f.allow.includes(ref.originalId))),
     )
   );
 }
@@ -100,12 +102,49 @@ const columns = ['id', 'conversation_id', 'role', 'content', 'timestamp', 'messa
 // A published generation is immutable. Cache only its metadata, never access decisions.
 // Reread the profile and reapply permitted() on every lookup, including cache hits.
 let cached: { path: string; conversations: Conversation[] } | undefined;
-async function open(home: string, gen: string, reuse = false) {
+async function open(home: string, gen: string, reuse = false, q?: Selection) {
   if (!/^gen-[0-9a-f-]+$/.test(gen)) throw Error('invalid generation');
   const file = join(home, gen, historyFile);
   if (existsSync(file)) {
     const sql = readHistory(file);
     try {
+      // Narrow by indexed fields before decoding metadata. Always recheck the
+      // active profile and all filters below, including on a pinned generation.
+      if (q) {
+        const predicates: string[] = [],
+          values: string[] = [];
+        if (q.chat) {
+          predicates.push('chat=?');
+          values.push(q.chat);
+        }
+        if (q.conversation) {
+          predicates.push('conversation=?');
+          values.push(q.conversation);
+        }
+        if (q.provider) {
+          predicates.push('provider=?');
+          values.push(q.provider);
+        }
+        if (q.turn) {
+          predicates.push('chat=(SELECT conversation_id FROM messages WHERE id=?)');
+          values.push(q.turn);
+        }
+        if (q.project && !q.project.startsWith('/')) {
+          predicates.push('project=?');
+          values.push(q.project);
+        }
+        if (predicates.length) {
+          const rows = sql
+            .prepare(
+              "SELECT json_remove(metadata,'$.sourceRef.scope.turns') FROM chats WHERE " +
+                predicates.join(' AND ')
+            )
+            .pluck()
+            .all(...values)
+            .map((s) => JSON.parse(String(s)) as Conversation);
+          return { db: sql, sql, conversations: withTurns(sql, rows), mt: undefined };
+        }
+      }
       const conversations = reuse && cached?.path === file ? cached.conversations : metadata(sql, reuse);
       if (reuse) cached = {path:file, conversations};
       return {db:sql, sql, conversations: reuse ? withTurns(sql, conversations) : conversations, mt:undefined};
@@ -466,7 +505,8 @@ export async function selectChats(home: string, q: Selection): Promise<Snapshot 
   const feeds = new Map(profile.sources
     .filter((f) => !profile.purged.includes(f.account))
     .map((f) => [f.key, f]));
-  const { db, conversations, mt, sql } = await open(home, gen, true);
+  const { db, conversations, mt, sql } = await open(home, gen, true,
+    profile.sources.some(f => f.cwd === q.project && !!q.project) ? {...q, project: undefined} : q);
   try {
     const turnChat = sql && q.turn
       ? sql.prepare('SELECT conversation_id FROM messages WHERE id=?').pluck().get(q.turn)
